@@ -4,6 +4,27 @@
 
 ## 未发布 (Unreleased)
 
+- **矢量图抓取**：针对 LaTeX/Beamer 导出的论文（Figure 是矢量绘制而非位图），
+  新增 `providers.pdf_pymupdf.extract_vector_figures(doc, page)`，
+  用空间聚类把 `get_drawings()` 合并成"图表区域"；`_extract_images` 追加第四档
+  "矢量图截图"（source=`vector_crop`）。新增 `SkillOptions.enable_vector_figure_crop`（默认 True）。
+- **图内标签屏蔽**：`compose._dedup` 扩展——`source="vector_crop"` 的 image bbox 内的
+  text / heading 视作"图内标签"，整体从正文中删除，避免 Figure 标签漏进正文。
+- **FIGURE_MISSED 维度**：`inspect._check_figure_coverage` 对高密度矢量绘制页面
+  但无图像输出的情况发 warning，不影响 passed 但可进入 retry_plan。
+- **运行时依赖检查**：`pipeline._detect_capabilities` 区分"Python 模块可用"与
+  "系统二进制可用"（对 tesseract 用 `shutil.which`）；缺依赖时发 `provider_unavailable`
+  事件并把具体的 `pip install` / `winget install` 命令写进 `SkillResult.warnings`，
+  Agent 可直接读取处理。
+- **Skill 安装器** `tools/install_skill.py`：端到端一步安装——解压 zip + 自动
+  `pip install pdfplumber pytesseract` + 导入校验。
+  - `python tools/install_skill.py <zip>` 默认装到 `~/.workbuddy/skills/<name>/`；
+  - `--dest` 自定义；`--no-deps` 跳过依赖；`--python` 绑定指定解释器。
+- 修复 `core/assets.AssetManager` 缺失 `figure` kind 导致扩展名回落到 `.bin`。
+- 新增 5 个针对矢量图 / shadow 去重 / 依赖警告的集成测试；全量 63 → 68 仍 100% 通过。
+
+## 打包与安装流程修复 (Unreleased · earlier)
+
 - **打包工具** `tools/build_skill.py`：零依赖、可重现（sha256 稳定）的 Skill 打包脚本；
   产出 `dist/qiq-pdf2md-<version>.zip` + `.sha256` + `.manifest.json`。
   - `python tools/build_skill.py` 直接打包；

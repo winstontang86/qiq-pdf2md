@@ -31,6 +31,7 @@ BlockType = Literal[
     "table_image",
     "formula_text",
     "formula_image",
+    "code_block",
     "page_fallback",
 ]
 
@@ -118,6 +119,8 @@ class DocumentProfile:
     has_dual_column_pages: bool
     pdf_metadata: dict = field(default_factory=dict)
     recommended_strategies: dict[int, str] = field(default_factory=dict)
+    # A 方案：References 段开始的 page_index；None 表示未检测到或禁用截断
+    references_from_page: int | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +176,13 @@ class SkillOptions:
     enable_layout_model: bool = False
     enable_table_structure: bool = True
     enable_formula_crop: bool = True
+    # 矢量图形聚合截图（LaTeX/Beamer 论文的 Figure 常是矢量，不是位图）
+    enable_vector_figure_crop: bool = True
+    # 启用 FigureRegion 统一通道（B 方案）：把 image+drawings 整块合并后截图
+    # 关闭时回退到旧的 extract_images + extract_vector_figures 各自为政的行为
+    enable_figure_regions: bool = True
+    # References 之后的页面默认不输出（A 方案）
+    truncate_at_references: bool = True
     quality_threshold: float = 0.90
     render_dpi: int = 200
     fallback_render_dpi: int = 150

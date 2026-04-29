@@ -12,13 +12,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-AssetKind = Literal["img", "table", "formula", "fullpage"]
+AssetKind = Literal["img", "table", "formula", "fullpage", "figure"]
 
 _EXT_BY_KIND = {
     "img": "png",
     "table": "png",
     "formula": "png",
     "fullpage": "png",
+    "figure": "png",
 }
 
 

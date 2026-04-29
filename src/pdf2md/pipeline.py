@@ -60,9 +60,23 @@ def _detect_capabilities(ctx: "TaskContext") -> Capabilities:
         raise RuntimeError("CORE_PROVIDER_MISSING: PyMuPDF is required")
 
     opts = ctx.options
-    has_pdfplumber = bool(getattr(_tab, "AVAILABLE", False)) and opts.enable_table_structure
-    has_tesseract = bool(getattr(_ocr, "AVAILABLE", False)) and opts.enable_ocr
-    has_paddle = bool(getattr(_paddle, "AVAILABLE", False)) and opts.enable_layout_model
+    pdfplumber_module = bool(getattr(_tab, "AVAILABLE", False))
+    tesseract_module = bool(getattr(_ocr, "AVAILABLE", False))
+    paddle_module = bool(getattr(_paddle, "AVAILABLE", False))
+
+    # 运行时二进制存在性检测（仅对 tesseract，因为它不是纯 Python 包）
+    tesseract_binary = False
+    if tesseract_module:
+        try:
+            import shutil as _sh
+
+            tesseract_binary = _sh.which("tesseract") is not None
+        except Exception:
+            tesseract_binary = False
+
+    has_pdfplumber = pdfplumber_module and opts.enable_table_structure
+    has_tesseract = tesseract_module and tesseract_binary and opts.enable_ocr
+    has_paddle = paddle_module and opts.enable_layout_model
 
     caps = Capabilities(
         has_pymupdf=has_pymupdf,
@@ -71,21 +85,60 @@ def _detect_capabilities(ctx: "TaskContext") -> Capabilities:
         has_paddle=has_paddle,
     )
 
-    # 对缺失的可选 provider 发事件
-    for name, present in (
-        ("pdfplumber", has_pdfplumber),
-        ("tesseract", has_tesseract),
-        ("paddleocr", has_paddle),
-    ):
-        if not present:
-            emit(
-                ctx,
-                "provider_unavailable",
-                "capabilities",
-                level="info",
-                provider=name,
-                reason="unavailable or disabled",
-            )
+    # 缺失矩阵 → 结构化事件 + 用户可读 warnings（Agent 能直接读）
+    missing_summary: list[dict[str, str]] = []
+    if opts.enable_table_structure and not pdfplumber_module:
+        missing_summary.append(
+            {
+                "provider": "pdfplumber",
+                "reason": "module not installed",
+                "capability": "table_structure",
+                "install": "pip install pdfplumber",
+            }
+        )
+    if opts.enable_ocr and not tesseract_module:
+        missing_summary.append(
+            {
+                "provider": "pytesseract",
+                "reason": "module not installed",
+                "capability": "ocr",
+                "install": "pip install pytesseract",
+            }
+        )
+    if opts.enable_ocr and tesseract_module and not tesseract_binary:
+        missing_summary.append(
+            {
+                "provider": "tesseract-ocr",
+                "reason": "binary not found in PATH",
+                "capability": "ocr",
+                "install": "Install Tesseract OCR binary (winget install UB-Mannheim.TesseractOCR / apt install tesseract-ocr / brew install tesseract)",
+            }
+        )
+    if opts.enable_layout_model and not paddle_module:
+        missing_summary.append(
+            {
+                "provider": "paddleocr",
+                "reason": "module not installed",
+                "capability": "layout_enhanced",
+                "install": "pip install paddleocr",
+            }
+        )
+
+    for miss in missing_summary:
+        emit(
+            ctx,
+            "provider_unavailable",
+            "capabilities",
+            level="warn",
+            provider=miss["provider"],
+            capability=miss["capability"],
+            reason=miss["reason"],
+            install_hint=miss["install"],
+        )
+        ctx.warnings.append(
+            f"DEPENDENCY_MISSING:{miss['capability']}: {miss['reason']} — "
+            f"run `{miss['install']}` to enable"
+        )
 
     emit(
         ctx,
@@ -140,16 +193,63 @@ def _build_document_profile(ctx: "TaskContext", doc=None) -> DocumentProfile:
 
         is_scanned_majority = scanned_count >= (len(sample_indices) + 1) // 2
 
+        # A 方案：扫描 References 首次出现页（限制在后 30% 范围内，避免误伤小节）
+        references_from_page: int | None = None
+        if ctx.options.truncate_at_references and page_count >= 3:
+            min_ref_page = max(2, int(page_count * 0.3))
+            for pi in range(min_ref_page, page_count):
+                try:
+                    tbs = _pdf.extract_text_blocks(doc, pi)
+                except Exception:
+                    continue
+                if _is_references_header_page(tbs):
+                    references_from_page = pi
+                    emit(
+                        ctx,
+                        "references_detected",
+                        "analyze",
+                        level="info",
+                        page_index=pi,
+                    )
+                    break
+
         return DocumentProfile(
             page_count=page_count,
             is_scanned_majority=is_scanned_majority,
             has_dual_column_pages=dual_column_hit,
             pdf_metadata=metadata,
             recommended_strategies=recs,
+            references_from_page=references_from_page,
         )
     finally:
         if own_doc:
             _pdf.close_document(doc)
+
+
+def _is_references_header_page(text_blocks: list) -> bool:
+    """判断某页是否是 References 起始页。
+
+    规则（任一命中即成立）：
+      - 某 text block 包含 "References" / "参考文献" / "Bibliography" 作为单独一行
+        且字号较大（size_avg ≥ 14）或该行 is_bold；
+      - 或者该页首个非空文本块就是以上关键词。
+    """
+    if not text_blocks:
+        return False
+    targets = ("references", "参考文献", "bibliography")
+    for i, tb in enumerate(text_blocks[:5]):  # 只看页首 5 个块
+        txt = (tb.get("text") or "").strip().lower()
+        if not txt:
+            continue
+        # 去除编号前缀 "a." / "6." 等
+        head = txt.split("\n", 1)[0].strip().lstrip(".0123456789 ")
+        if head in targets or any(head.startswith(t) for t in targets):
+            size = tb.get("size_avg", 0.0) or 0.0
+            is_bold = bool(tb.get("is_bold"))
+            # 标题特征：要么字号大，要么加粗
+            if size >= 13.0 or is_bold or i == 0:
+                return True
+    return False
 
 
 def _sample_indices(page_count: int) -> list[int]:
@@ -308,8 +408,25 @@ def run(ctx: "TaskContext") -> SkillResult:
 
         # 3. 逐页 extract
         page_results: list[PageResult] = []
+        truncate_from = profile.references_from_page
+        if truncate_from is not None:
+            ctx.warnings.append(
+                f"TRUNCATED_AT_REFERENCES: skipped pages {truncate_from + 1}..{profile.page_count}"
+                " (set options.truncate_at_references=False to disable)"
+            )
         with stage_timer(ctx, "extract"):
             for pi in range(profile.page_count):
+                # A 方案：References 起始页及之后直接跳过（truncate_at_references）
+                if truncate_from is not None and pi >= truncate_from:
+                    emit(
+                        ctx,
+                        "page_skipped",
+                        "extract",
+                        level="info",
+                        page_index=pi,
+                        reason="after_references",
+                    )
+                    continue
                 if ctx.budget.exhausted():
                     emit(
                         ctx,

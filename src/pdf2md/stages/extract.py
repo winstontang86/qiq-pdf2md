@@ -90,6 +90,83 @@ def _heading_guess(text: str, size_hint: float | None = None) -> bool:
     return False
 
 
+_PSEUDOCODE_LINE = re.compile(r"^\s*\d{1,3}:\s")
+
+
+def _merge_pseudocode_blocks(blocks: list[LayoutBlock], page_index: int) -> list[LayoutBlock]:
+    """把"连续 ≥ 3 个以 `<数字>:` 开头的 text 块"合并成一个 code_block。
+
+    规则（E 方案）：
+      - 扫描按 y 近邻排序的 text/heading 块（不含 image/table/formula）；
+      - 以连续性为分组依据，若一组里至少 3 个命中 _PSEUDOCODE_LINE，整组（包括组内未命中但夹在中间的行）合并为 code_block；
+      - block_id 复用第一个块的；bbox 取外接矩形；content 用 "\n" 拼接；
+      - 其他块保持不变。
+    """
+    if not blocks:
+        return blocks
+
+    # 按 y0 排序便于识别连续行
+    indexed = list(enumerate(blocks))
+    ordered = sorted(indexed, key=lambda kv: (kv[1].bbox[1], kv[1].bbox[0]))
+
+    kept: list[LayoutBlock | None] = [b for b in blocks]
+
+    i = 0
+    while i < len(ordered):
+        orig_idx, b = ordered[i]
+        if b.block_type not in ("text", "heading"):
+            i += 1
+            continue
+        txt = (b.content or "").strip()
+        if not _PSEUDOCODE_LINE.match(txt.split("\n", 1)[0]):
+            i += 1
+            continue
+        # 向后找连续命中组（允许中间夹 1-2 个非命中行，如注释或 for/end）
+        group = [(orig_idx, b)]
+        j = i + 1
+        while j < len(ordered):
+            oj, bj = ordered[j]
+            if bj.block_type not in ("text", "heading"):
+                break
+            tj = (bj.content or "").strip()
+            first_line = tj.split("\n", 1)[0]
+            # 允许：命中行号格式，或 'for ... do' / 'end for' / 'Require:' / 'Ensure:' 等
+            if _PSEUDOCODE_LINE.match(first_line) or first_line.lower().startswith(
+                ("for ", "end for", "end if", "end while", "while ", "if ", "require:", "ensure:", "return ", "output ")
+            ):
+                group.append((oj, bj))
+                j += 1
+                continue
+            break
+        hits = sum(
+            1 for _, g in group if _PSEUDOCODE_LINE.match((g.content or "").strip().split("\n", 1)[0])
+        )
+        if hits >= 3 and len(group) >= 3:
+            # 合并
+            x0 = min(g.bbox[0] for _, g in group)
+            y0 = min(g.bbox[1] for _, g in group)
+            x1 = max(g.bbox[2] for _, g in group)
+            y1 = max(g.bbox[3] for _, g in group)
+            merged_text = "\n".join((g.content or "").strip() for _, g in group)
+            first_oidx = group[0][0]
+            first = blocks[first_oidx]
+            kept[first_oidx] = LayoutBlock(
+                page_index=first.page_index,
+                block_id=first.block_id,
+                block_type="code_block",
+                bbox=(x0, y0, x1, y1),
+                content=merged_text,
+                source=first.source,
+            )
+            for oj, _ in group[1:]:
+                kept[oj] = None
+            i = j
+        else:
+            i += 1
+
+    return [b for b in kept if b is not None]
+
+
 # =============================================================
 # Section B: 文本提取
 # =============================================================
@@ -210,9 +287,132 @@ def _extract_ocr_text(
 def _extract_images(
     ctx: "TaskContext", doc, page_index: int, seq_start: int
 ) -> tuple[list[LayoutBlock], int]:
-    """图片提取三档（docs/01 §4.4）：
-       原图 bytes 保存 → 失败则按 bbox 区域截图 → 依旧失败则跳过（整页 fallback 由 run 兜）。
+    """图片提取。
+
+    默认走 **FigureRegion 统一通道**（B 方案）：
+      把位图 (get_images) 与矢量 (get_drawings) 合并到同一套聚类，
+      相邻 (gap<=40pt) 的组件合并成一个"图区域"；整块截图输出单个 image 块。
+      同一区域内的位图和矢量元素不再各自产出块，避免 Figure 被拆碎。
+
+    若 `enable_figure_regions=False`，回退到老路径（原图 + 矢量聚类各自输出）。
     """
+    if getattr(ctx.options, "enable_figure_regions", True):
+        return _extract_images_regions(ctx, doc, page_index, seq_start)
+    return _extract_images_legacy(ctx, doc, page_index, seq_start)
+
+
+def _extract_images_regions(
+    ctx: "TaskContext", doc, page_index: int, seq_start: int
+) -> tuple[list[LayoutBlock], int]:
+    """FigureRegion 通道：位图 + 矢量统一聚合后整块输出。"""
+    from pdf2md.providers import pdf_pymupdf as _pdf
+
+    assert ctx.asset_manager is not None
+    blocks: list[LayoutBlock] = []
+    seq = seq_start
+
+    try:
+        regions = _pdf.extract_figure_regions(doc, page_index)
+    except Exception as e:
+        emit(
+            ctx,
+            "provider_error",
+            "extract",
+            level="warn",
+            page_index=page_index,
+            provider="pdf_pymupdf.extract_figure_regions",
+            error=str(e),
+        )
+        regions = []
+
+    for i, reg in enumerate(regions, start=1):
+        bbox = reg["bbox"]
+        rel: str | None = None
+        source: str = "native"
+
+        # 只含一张 raster 且没矢量 → 优先直接保留原图字节
+        if (
+            reg.get("raw_image_bytes")
+            and not reg["has_vector"]
+            and reg["raster_count"] == 1
+        ):
+            try:
+                rel = ctx.asset_manager.save_image(
+                    page_index=page_index,
+                    seq=i,
+                    image_bytes=reg["raw_image_bytes"],
+                    kind="img",
+                )
+                source = "native"
+            except Exception:
+                rel = None
+
+        # 复合区域 / 保存原图失败 → 整块截图
+        if rel is None:
+            try:
+                png = _pdf.render_clip_png(
+                    doc, page_index, bbox, dpi=ctx.options.render_dpi
+                )
+                rel = ctx.asset_manager.save_image(
+                    page_index=page_index,
+                    seq=i,
+                    image_bytes=png,
+                    kind="figure",
+                )
+                # 标识 source：复合区域用 vector_crop（即使含 raster），便于 compose 做 shadow 去重
+                source = "vector_crop"
+                emit(
+                    ctx,
+                    "degraded",
+                    "fallback",
+                    level="info",
+                    page_index=page_index,
+                    **{
+                        "from": "figure_region",
+                        "to": "image_crop",
+                        "reason": "composite_region",
+                        "has_raster": reg["has_raster"],
+                        "has_vector": reg["has_vector"],
+                        "drawing_count": reg["drawing_count"],
+                    },
+                )
+            except Exception as e:
+                emit(
+                    ctx,
+                    "provider_error",
+                    "extract",
+                    level="warn",
+                    page_index=page_index,
+                    provider="figure_region_crop",
+                    error=str(e),
+                )
+                continue
+
+        blocks.append(
+            LayoutBlock(
+                page_index=page_index,
+                block_id=make_block_id(page_index, seq),
+                block_type="image",
+                bbox=bbox,
+                asset_path=rel,
+                source=source,
+                metadata={
+                    "has_raster": reg["has_raster"],
+                    "has_vector": reg["has_vector"],
+                    "drawing_count": reg["drawing_count"],
+                    "raster_count": reg["raster_count"],
+                },
+            )
+        )
+        seq += 1
+
+    return blocks, seq
+
+
+def _extract_images_legacy(
+    ctx: "TaskContext", doc, page_index: int, seq_start: int
+) -> tuple[list[LayoutBlock], int]:
+    """旧路径：原图 + 矢量聚类各自输出。保留作为 enable_figure_regions=False 的回退。"""
     from pdf2md.providers import pdf_pymupdf as _pdf
 
     assert ctx.asset_manager is not None
@@ -235,8 +435,6 @@ def _extract_images(
     for i, im in enumerate(imgs):
         rel: str | None = None
         source: str = "native"
-
-        # 1) 原图保存
         try:
             rel = ctx.asset_manager.save_image(
                 page_index=page_index,
@@ -244,18 +442,9 @@ def _extract_images(
                 image_bytes=im["bytes"],
                 kind="img",
             )
-        except Exception as e:
-            emit(
-                ctx,
-                "provider_error",
-                "extract",
-                level="warn",
-                page_index=page_index,
-                provider="asset_manager",
-                error=str(e),
-            )
+        except Exception:
+            rel = None
 
-        # 2) 原图失败 → 区域截图兜底
         if rel is None:
             try:
                 png = _pdf.render_clip_png(
@@ -268,29 +457,8 @@ def _extract_images(
                     kind="img",
                 )
                 source = "cropped"
-                emit(
-                    ctx,
-                    "degraded",
-                    "fallback",
-                    level="warn",
-                    page_index=page_index,
-                    **{
-                        "from": "image_native",
-                        "to": "image_crop",
-                        "reason": "native_extract_failed",
-                    },
-                )
-            except Exception as e:
-                emit(
-                    ctx,
-                    "provider_error",
-                    "extract",
-                    level="warn",
-                    page_index=page_index,
-                    provider="image_crop",
-                    error=str(e),
-                )
-                continue  # 两种都失败 → 本图放弃
+            except Exception:
+                continue
 
         blocks.append(
             LayoutBlock(
@@ -303,6 +471,44 @@ def _extract_images(
             )
         )
         seq += 1
+
+    if getattr(ctx.options, "enable_vector_figure_crop", True):
+        try:
+            figures = _pdf.extract_vector_figures(doc, page_index)
+        except Exception:
+            figures = []
+        existing_bboxes = [b.bbox for b in blocks if b.block_type == "image"]
+
+        def _overlaps(a, b) -> bool:
+            return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+        for fi, fig in enumerate(figures, start=1):
+            bbox = fig["bbox"]
+            if any(_overlaps(bbox, eb) for eb in existing_bboxes):
+                continue
+            try:
+                png = _pdf.render_clip_png(doc, page_index, bbox, dpi=ctx.options.render_dpi)
+                rel = ctx.asset_manager.save_image(
+                    page_index=page_index,
+                    seq=len(existing_bboxes) + fi,
+                    image_bytes=png,
+                    kind="figure",
+                )
+            except Exception:
+                continue
+            blocks.append(
+                LayoutBlock(
+                    page_index=page_index,
+                    block_id=make_block_id(page_index, seq),
+                    block_type="image",
+                    bbox=bbox,
+                    asset_path=rel,
+                    source="vector_crop",
+                    metadata={"drawing_count": fig["drawing_count"]},
+                )
+            )
+            seq += 1
+
     return blocks, seq
 
 
@@ -314,7 +520,12 @@ def _extract_images(
 def _extract_tables(
     ctx: "TaskContext", doc, page_index: int, seq_start: int
 ) -> tuple[list[LayoutBlock], int]:
-    """S2：pdfplumber 提取 → 可靠则 table_md，不可靠则 table_image 兜底。"""
+    """表格四档（C 方案）：
+       档 1 lines 策略结构化 → table_md（is_reliable 通过才保留）；
+       档 2 text 策略结构化 → table_md（is_reliable 通过才保留）；
+       档 3 bbox 存在但 is_reliable 失败 → table_image 截图；
+       档 4 pdfplumber 两策略都 0 张 → 启发式密集数字簇，命中则截图为 table_image。
+    """
     caps = ctx.capabilities
     if (
         caps is None
@@ -327,16 +538,53 @@ def _extract_tables(
     from pdf2md.providers import table_pdfplumber as _tab
 
     tables = _tab.extract_tables(ctx.pdf_path, page_index)
-    if not tables:
-        return [], seq_start
-
     assert ctx.asset_manager is not None
     blocks: list[LayoutBlock] = []
     seq = seq_start
 
+    def _crop_as_table(bbox, idx, reason):
+        try:
+            png = _pdf.render_clip_png(doc, page_index, bbox, dpi=ctx.options.render_dpi)
+        except Exception as e:
+            emit(
+                ctx,
+                "provider_error",
+                "extract",
+                level="warn",
+                page_index=page_index,
+                provider="table_crop",
+                error=str(e),
+            )
+            return False
+        try:
+            rel = ctx.asset_manager.save_image(
+                page_index=page_index, seq=idx, image_bytes=png, kind="table"
+            )
+        except Exception:
+            return False
+        blocks.append(
+            LayoutBlock(
+                page_index=page_index,
+                block_id=make_block_id(page_index, seq + len(blocks) - (len(blocks))),
+                block_type="table_image",
+                bbox=tuple(bbox),
+                asset_path=rel,
+                source="cropped",
+            )
+        )
+        emit(
+            ctx,
+            "degraded",
+            "fallback",
+            level="warn",
+            page_index=page_index,
+            **{"from": "table_md", "to": "table_image", "reason": reason},
+        )
+        return True
+
     for idx, t in enumerate(tables, start=1):
         bbox = t["bbox"]
-        if _tab.is_reliable(t):
+        if t.get("strategy") == "lines" and _tab.is_reliable(t):
             md = _tab.to_markdown(t)
             blocks.append(
                 LayoutBlock(
@@ -346,58 +594,64 @@ def _extract_tables(
                     bbox=bbox,
                     markdown=md,
                     source="native",
-                    metadata={"n_rows": t["n_rows"], "n_cols": t["n_cols"]},
+                    metadata={
+                        "n_rows": t["n_rows"],
+                        "n_cols": t["n_cols"],
+                        "strategy": "lines",
+                    },
+                )
+            )
+            seq += 1
+        elif t.get("strategy") == "text" and _tab.is_reliable(t):
+            md = _tab.to_markdown(t)
+            blocks.append(
+                LayoutBlock(
+                    page_index=page_index,
+                    block_id=make_block_id(page_index, seq),
+                    block_type="table_md",
+                    bbox=bbox,
+                    markdown=md,
+                    source="native",
+                    metadata={
+                        "n_rows": t["n_rows"],
+                        "n_cols": t["n_cols"],
+                        "strategy": "text",
+                    },
                 )
             )
             seq += 1
         else:
-            # 不可靠 → 截图兜底
-            try:
-                page = doc.load_page(page_index)
-                import fitz  # type: ignore
-
-                clip = fitz.Rect(*bbox)
-                zoom = ctx.options.render_dpi / 72.0
-                mat = fitz.Matrix(zoom, zoom)
-                pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
-                png = pix.tobytes("png")
-                rel = ctx.asset_manager.save_image(
-                    page_index=page_index, seq=idx, image_bytes=png, kind="table"
-                )
-                blocks.append(
-                    LayoutBlock(
-                        page_index=page_index,
-                        block_id=make_block_id(page_index, seq),
-                        block_type="table_image",
-                        bbox=bbox,
-                        asset_path=rel,
-                        source="cropped",
-                    )
+            # 有 bbox 但不可靠 → 截图
+            if _crop_as_table(bbox, idx, "low_confidence"):
+                # 把 block_id 修正为当前 seq
+                blocks[-1] = LayoutBlock(
+                    page_index=page_index,
+                    block_id=make_block_id(page_index, seq),
+                    block_type="table_image",
+                    bbox=tuple(bbox),
+                    asset_path=blocks[-1].asset_path,
+                    source="cropped",
                 )
                 seq += 1
-                emit(
-                    ctx,
-                    "degraded",
-                    "fallback",
-                    level="warn",
-                    page_index=page_index,
-                    **{
-                        "from": "table_md",
-                        "to": "table_image",
-                        "reason": "low_confidence",
-                    },
-                )
-            except Exception as e:
-                emit(
-                    ctx,
-                    "provider_error",
-                    "extract",
-                    level="warn",
-                    page_index=page_index,
-                    provider="table_crop",
-                    error=str(e),
-                )
-                continue
+
+    # 档 4：pdfplumber 全扑空 → 启发式"数字密集文本簇"
+    if not blocks:
+        try:
+            text_blocks = _pdf.extract_text_blocks(doc, page_index)
+        except Exception:
+            text_blocks = []
+        region = _tab.heuristic_table_region(text_blocks)
+        if region is not None and _crop_as_table(region["bbox"], 1, "heuristic_density"):
+            blocks[-1] = LayoutBlock(
+                page_index=page_index,
+                block_id=make_block_id(page_index, seq),
+                block_type="table_image",
+                bbox=tuple(region["bbox"]),
+                asset_path=blocks[-1].asset_path,
+                source="cropped",
+                metadata={"heuristic_count": region["count"]},
+            )
+            seq += 1
 
     return blocks, seq
 
@@ -492,6 +746,10 @@ def _extract_formulas(
 
     for idx, tb in enumerate(text_blocks, start=1):
         text = tb["text"]
+        # 伪代码行（以 `<数字>:` 开头）不参与公式判定，避免把 Algorithm 某一行判成公式
+        first_line = (text or "").strip().split("\n", 1)[0]
+        if _PSEUDOCODE_LINE.match(first_line):
+            continue
         score = _formula_signal(text)
         if score < threshold:
             continue
@@ -668,6 +926,8 @@ def run(
 
         # B: 文本（原生 → 不足时 OCR 补齐）
         text_blocks, seq = _extract_native_text(ctx, doc, page_index, seq)
+        # E 方案：识别伪代码块（如 Algorithm 1 的行号格式），合并到 code_block
+        text_blocks = _merge_pseudocode_blocks(text_blocks, page_index)
         blocks.extend(text_blocks)
 
         need_ocr = (

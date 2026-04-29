@@ -300,6 +300,219 @@ def _score_performance(
     return max(0.0, ratio_ok), issues
 
 
+def _check_figure_coverage(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> list[QualityIssue]:
+    """探测"有矢量图但未截图"的页面。
+
+    读取每一页的 drawings；若绘制元素密度很高（>= 20 个），但该页没有任何
+    image / table_image / page_fallback 块，则判定图形被漏掉，生成
+    `FIGURE_MISSED` warning（不阻塞 passed，仅提示用户/Agent）。
+    """
+    if not ctx.capabilities or not ctx.capabilities.has_pymupdf:
+        return []
+
+    from pdf2md.providers import pdf_pymupdf as _pdf
+
+    # 按页索引已有图像/表格截图/兜底
+    has_image_block: dict[int, bool] = {}
+    for b in blocks:
+        if b.block_type in ("image", "table_image", "page_fallback"):
+            has_image_block[b.page_index] = True
+
+    try:
+        doc = _pdf.open_document(ctx.pdf_path)
+    except Exception:
+        return []
+
+    issues: list[QualityIssue] = []
+    try:
+        for pi in range(ctx.pages_total):
+            if has_image_block.get(pi):
+                continue
+            try:
+                drawings = doc.load_page(pi).get_drawings() or []
+            except Exception:
+                continue
+            if len(drawings) >= 20:
+                issues.append(
+                    QualityIssue(
+                        page_index=pi,
+                        code="FIGURE_MISSED",
+                        message=(
+                            f"第 {pi + 1} 页检测到 {len(drawings)} 个矢量绘制元素但"
+                            "未输出任何图像块，可能是 Figure 被漏掉；"
+                            "考虑开启 enable_vector_figure_crop 或提高 DPI 重试"
+                        ),
+                        severity="medium",
+                        retry_action="fullpage_fallback",
+                    )
+                )
+    finally:
+        _pdf.close_document(doc)
+    return issues
+
+
+def _check_text_cluster_suspicious(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> list[QualityIssue]:
+    """疑似未识别表格：同页 ≥ 15 个"短数字文本块"，但本页没有 table_* / image 块。"""
+    from collections import defaultdict
+
+    by_page: dict[int, list[LayoutBlock]] = defaultdict(list)
+    for b in blocks:
+        by_page[b.page_index].append(b)
+
+    issues: list[QualityIssue] = []
+    for pi, bs in by_page.items():
+        has_structural = any(
+            b.block_type in ("table_md", "table_html", "table_image", "image", "page_fallback")
+            for b in bs
+        )
+        if has_structural:
+            continue
+        short_num = 0
+        for b in bs:
+            if b.block_type != "text":
+                continue
+            txt = (b.content or "").strip()
+            if not txt or "\n" in txt or len(txt) > 30:
+                continue
+            digits = sum(1 for c in txt if c.isdigit())
+            if digits > 0 and digits / max(1, len(txt)) >= 0.4:
+                short_num += 1
+        if short_num >= 15:
+            issues.append(
+                QualityIssue(
+                    page_index=pi,
+                    code="TEXT_CLUSTER_SUSPICIOUS",
+                    message=(
+                        f"第 {pi + 1} 页检测到 {short_num} 个短数字文本块但无任何表格/图像输出,"
+                        " 疑似未识别的表格。建议启用 rerun_table_as_image。"
+                    ),
+                    severity="medium",
+                    retry_action="rerun_table_with_image_fallback",
+                )
+            )
+    return issues
+
+
+def _check_formula_fragmented(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> list[QualityIssue]:
+    """公式片段化：formula_text 以等号、上下标运算符、∑ 等"悬挂符号"结尾 → 跨行公式被切。"""
+    issues: list[QualityIssue] = []
+    trailing = ("=", "·", "+", "-", "×", "÷", "∑", "∏", "∫", "√", "^", "_", "(", "[", "{")
+    for b in blocks:
+        if b.block_type != "formula_text":
+            continue
+        txt = (b.content or "").strip()
+        if not txt:
+            continue
+        last = txt.splitlines()[-1].strip()
+        if last and last[-1] in trailing:
+            issues.append(
+                QualityIssue(
+                    page_index=b.page_index,
+                    code="FORMULA_FRAGMENTED",
+                    message=f"第 {b.page_index + 1} 页公式块以悬挂符号 '{last[-1]}' 结尾,"
+                    " 可能是跨行公式被截断",
+                    severity="low",
+                    retry_action="rerun_formula_as_image",
+                )
+            )
+            # 一页最多一条，避免刷屏
+            continue
+    return issues
+
+
+def _check_image_overlapping(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> list[QualityIssue]:
+    """同页 image / table_image 的 bbox 重叠面积 > 30% 视为重复截图。"""
+    from collections import defaultdict
+
+    by_page: dict[int, list[LayoutBlock]] = defaultdict(list)
+    for b in blocks:
+        if b.block_type in ("image", "table_image"):
+            by_page[b.page_index].append(b)
+
+    def _overlap_area(a, b):
+        ix0 = max(a[0], b[0])
+        iy0 = max(a[1], b[1])
+        ix1 = min(a[2], b[2])
+        iy1 = min(a[3], b[3])
+        if ix1 <= ix0 or iy1 <= iy0:
+            return 0.0
+        return (ix1 - ix0) * (iy1 - iy0)
+
+    issues: list[QualityIssue] = []
+    for pi, bs in by_page.items():
+        if len(bs) < 2:
+            continue
+        n = len(bs)
+        reported = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                a, b = bs[i].bbox, bs[j].bbox
+                area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+                area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+                ov = _overlap_area(a, b)
+                if ov / min(area_a, area_b) > 0.3:
+                    issues.append(
+                        QualityIssue(
+                            page_index=pi,
+                            code="IMAGE_OVERLAPPING",
+                            message=f"第 {pi + 1} 页有图像 bbox 重叠 (>30%),"
+                            " 可能重复截图或子图被重复识别",
+                            severity="low",
+                            retry_action="rerun_image_extraction",
+                        )
+                    )
+                    reported = True
+                    break
+            if reported:
+                break
+    return issues
+
+
+def _check_post_references_content(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> list[QualityIssue]:
+    """若未启用 truncate_at_references 但 References 之后仍有正文。"""
+    if ctx.options.truncate_at_references:
+        return []
+    # 扫描 blocks 找 References 起始块
+    ref_page: int | None = None
+    for b in blocks:
+        if b.block_type != "heading":
+            continue
+        txt = (b.content or "").strip().lower()
+        if txt in ("references", "参考文献", "bibliography"):
+            ref_page = b.page_index
+            break
+    if ref_page is None:
+        return []
+    after_content = any(
+        b.page_index > ref_page and b.block_type in ("text", "heading", "image", "table_md", "table_image")
+        for b in blocks
+    )
+    if not after_content:
+        return []
+    return [
+        QualityIssue(
+            page_index=ref_page,
+            code="POST_REFERENCES_CONTENT",
+            message=(
+                f"References 起始于第 {ref_page + 1} 页,之后仍有 {sum(1 for b in blocks if b.page_index > ref_page)} 个输出块;"
+                "若这些是附录/引用列表,可设置 options.truncate_at_references=True 跳过。"
+            ),
+            severity="low",
+            retry_action=None,
+        )
+    ]
+
+
 # =============================================================
 # B: 严重错误判定
 # =============================================================
@@ -368,6 +581,15 @@ def run(
     # Markdown 结构合法性（docs/01 §4.8）——不加权, 但可触发 critical
     issues.extend(_check_md_structure(ctx))
 
+    # 矢量图形覆盖率（S5）——仅生成 warning，不参与评分
+    issues.extend(_check_figure_coverage(ctx, blocks))
+
+    # 真实性检测 D 方案（S6）
+    issues.extend(_check_text_cluster_suspicious(ctx, blocks))
+    issues.extend(_check_formula_fragmented(ctx, blocks))
+    issues.extend(_check_image_overlapping(ctx, blocks))
+    issues.extend(_check_post_references_content(ctx, blocks))
+
     dim_scores: dict[str, float] = {
         "coverage": cov_score,
         "assets": asset_score,
@@ -381,6 +603,22 @@ def run(
     # 加权总分
     total_weight = sum(_WEIGHTS.values())
     weighted = sum(dim_scores[d] * _WEIGHTS[d] for d in _WEIGHTS) / total_weight
+    # D 方案：真实性问题累计扣分（每 medium 扣 0.03, high 扣 0.08, 最低 0.6）
+    realness_penalty = 0.0
+    for iss in issues:
+        if iss.code in (
+            "TEXT_CLUSTER_SUSPICIOUS",
+            "FIGURE_MISSED",
+            "FORMULA_FRAGMENTED",
+            "IMAGE_OVERLAPPING",
+        ):
+            if iss.severity == "medium":
+                realness_penalty += 0.03
+            elif iss.severity == "high":
+                realness_penalty += 0.08
+            elif iss.severity == "low":
+                realness_penalty += 0.005
+    weighted = max(0.6, weighted - realness_penalty)
     score = round(weighted, 4)
 
     # per-page：以覆盖率为主
