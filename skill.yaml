@@ -5,7 +5,7 @@
 schema_version: "1.0"
 name: pdf-to-markdown
 package: qiq-pdf2md
-version: 0.1.0
+version: 0.4.0
 description: >
   本地运行的 PDF -> Markdown 转换 Skill；保留图片、表格、公式，
   支持扫描页兜底；不依赖 LLM 或云服务。返回结构化 SkillResult，
@@ -23,7 +23,7 @@ tags:
 
 entry:
   language: python
-  module: pdf2md.adapters.skill_entry
+  module: pdf2md.adapters.entry
   function: pdf_to_markdown
   signature: "pdf_to_markdown(pdf_path: str, options: SkillOptions | dict | None = None) -> SkillResult"
 
