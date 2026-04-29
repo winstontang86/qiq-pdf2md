@@ -62,16 +62,14 @@ def test_score_tables_no_tables_full_score():
     assert score == 1.0
 
 
-def test_score_tables_mixed_ratio():
+def test_score_tables_screenshot_is_full_score():
     ctx = _FakeCtx()
     blocks = [
-        _blk(0, 0, 0, "table_md", markdown="| a | b |"),
-        _blk(0, 1, 0, "table_md", markdown="| a | b |"),
-        _blk(0, 2, 0, "table_image", asset_path="t.png"),
+        _blk(0, 0, 0, "table_image", asset_path="t1.png"),
+        _blk(0, 1, 20, "table_image", asset_path="t2.png"),
     ]
     score, _ = _score_tables(ctx, blocks)
-    # 2/3 md + 1/3 image，score = max(0.6, 2/3)
-    assert 0.66 <= score <= 0.67
+    assert score == 1.0
 
 
 def test_score_performance_flags_slow_pages():

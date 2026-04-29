@@ -390,6 +390,13 @@ def extract_figure_regions(
             or b[3] + gap < a[1]
         )
 
+    def _as_xref_set(value) -> set:
+        if value is None:
+            return set()
+        if isinstance(value, (list, tuple, set)):
+            return {v for v in value if v is not None}
+        return {value}
+
     # 3) 聚类合并（两轮：先 gap=merge_gap，再 gap=merge_gap*0.6 做收敛）
     def _merge_round(data: list[list], gap: float) -> list[list]:
         used = [False] * len(data)
@@ -399,7 +406,7 @@ def extract_figure_regions(
                 continue
             x0, y0, x1, y1 = a[0], a[1], a[2], a[3]
             has_raster = bool(a[4])
-            raster_xrefs: set = {a[5]} if a[5] is not None else set()
+            raster_xrefs = _as_xref_set(a[5])
             drawing_count = int(a[6])
             used[i] = True
             # 不断尝试合并
@@ -416,8 +423,7 @@ def extract_figure_regions(
                         x1 = max(x1, b[2])
                         y1 = max(y1, b[3])
                         has_raster = has_raster or bool(b[4])
-                        if b[5] is not None:
-                            raster_xrefs.add(b[5])
+                        raster_xrefs.update(_as_xref_set(b[5]))
                         drawing_count += int(b[6])
                         used[j] = True
                         expanded = True

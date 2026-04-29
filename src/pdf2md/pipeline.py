@@ -354,7 +354,7 @@ def maybe_single_retry(
                 finally:
                     ctx.options.render_dpi = original_dpi
             elif action == "rerun_table_with_image_fallback":
-                ctx.options.enable_table_structure = False
+                ctx.options.enable_table_structure = True
                 try:
                     new_pr = _extract_stage.run(ctx, pr.page_index, dummy_profile, doc=doc)
                 finally:

@@ -2,7 +2,7 @@
 
 本 Skill 用于将 **PDF 本地转换为 Markdown**，在不依赖外部 API、大模型或云服务的前提下，尽量保留 PDF 中的**文字、图片、表格、公式和页面阅读顺序**。对于复杂论文、双栏排版、扫描版 PDF 等场景，会优先使用本地规则引擎与可选 OCR/版面增强能力；当表格、公式或扫描页无法稳定结构化还原时，会自动降级为对应区域截图或整页截图，确保输出结果不为空且资源引用可用。
 
-> **Version**: 0.4.1
+> **Version**: 0.4.2
 > **Category**: document-processing / local-only
 > **Entry point**: `pdf2md.adapters.entry:pdf_to_markdown`
 > **Companion metadata**: [`skill.yaml`](./skill.yaml)
@@ -75,7 +75,7 @@ def pdf_to_markdown(
 | `soft_timeout_seconds` | int | 25 | 单页软超时（超过则跳过高成本步骤） |
 | `enable_ocr` | bool | true | 是否允许启用 OCR |
 | `enable_layout_model` | bool | false | 是否允许启用增强版面分析（需 paddle） |
-| `enable_table_structure` | bool | true | 是否尝试结构化解析表格 |
+| `enable_table_structure` | bool | true | 是否尝试检测表格区域并截图输出 |
 | `enable_formula_crop` | bool | true | 是否允许公式截图兜底 |
 | `quality_threshold` | float | 0.90 | 质量通过阈值 |
 | `render_dpi` | int | 200 | 主渲染 DPI |

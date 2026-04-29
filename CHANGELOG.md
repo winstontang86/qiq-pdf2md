@@ -2,6 +2,13 @@
 
 遵循 [semver](https://semver.org/)；对外契约 = `pdf_to_markdown` 签名 + `SkillOptions` + `SkillResult` + 事件名。
 
+## 0.4.2
+
+- **表格策略简化**：native 后端不再尝试把表格重建为 Markdown；检测到表格区域后统一输出 `table_image` 截图，避免复杂表头、合并单元格、密集数值表在 Markdown 中失真。
+- **FigureRegion 修复**：修复 `extract_figure_regions()` 第二轮聚类中 raster xref list 被加入 set 导致的 `unhashable type: 'list'`。
+- **质量评分调整**：`table_image` 视为可接受表格产物，不再因未生成 `table_md` 扣分；历史 `table_md/table_html` 仍保持兼容。
+- **重试逻辑调整**：`rerun_table_with_image_fallback` 保持表格检测开启，重跑后直接产出截图表格。
+
 ## 0.4.1
 
 - **矢量图抓取**：针对 LaTeX/Beamer 导出的论文（Figure 是矢量绘制而非位图），

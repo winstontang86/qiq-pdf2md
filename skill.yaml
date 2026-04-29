@@ -5,7 +5,7 @@
 schema_version: "1.0"
 name: qiq-pdf2md
 package: qiq-pdf2md
-version: 0.4.1
+version: 0.4.2
 description: >
   本地运行的 PDF -> Markdown 转换 Skill；保留图片、表格、公式，
   支持扫描页兜底；不依赖 LLM 或云服务。返回结构化 SkillResult，
@@ -79,6 +79,7 @@ inputs:
     - name: enable_table_structure
       type: boolean
       default: true
+      description: 是否检测表格区域并截图输出
     - name: enable_formula_crop
       type: boolean
       default: true

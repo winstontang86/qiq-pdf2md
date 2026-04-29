@@ -138,15 +138,17 @@ def _score_ordering(
 def _score_tables(
     ctx: "TaskContext", blocks: list[LayoutBlock]
 ) -> tuple[float, list[QualityIssue]]:
-    """表格：没有表格或表格比例 < 10% 视为满分；否则按 table_md / table_image 的比值给分。"""
+    """表格：截图输出视为可接受结果，不再因未重建 Markdown 扣分。
+
+    复杂 PDF 表格常包含合并单元格、多层表头和密集数值，Markdown 无法可靠表达。
+    native 后端以 `table_image` 作为默认表格产物；是否漏表由后续图形覆盖、资源完整性等
+    独立检查负责。
+    """
     table_types = {"table_md", "table_html", "table_image"}
     tbs = [b for b in blocks if b.block_type in table_types]
     if not tbs:
         return 1.0, []
-    md_like = sum(1 for b in tbs if b.block_type in ("table_md", "table_html"))
-    ratio = md_like / len(tbs)
-    # 至少保留 0.6 下限：截图兜底也是"质量可接受"，只是不够完美
-    return max(0.6, ratio), []
+    return 1.0, []
 
 
 def _score_ocr(

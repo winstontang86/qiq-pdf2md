@@ -35,6 +35,8 @@ nosetests.xml
 tests/fixtures/*.md
 tests/fixtures/*.quality_report.json
 tests/fixtures/*_assets/
+tests/output/*
+tests/output_native_opt/*
 
 # ==== IDE / 编辑器 ====
 .idea/

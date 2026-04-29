@@ -520,11 +520,13 @@ def _extract_images_legacy(
 def _extract_tables(
     ctx: "TaskContext", doc, page_index: int, seq_start: int
 ) -> tuple[list[LayoutBlock], int]:
-    """表格四档（C 方案）：
-       档 1 lines 策略结构化 → table_md（is_reliable 通过才保留）；
-       档 2 text 策略结构化 → table_md（is_reliable 通过才保留）；
-       档 3 bbox 存在但 is_reliable 失败 → table_image 截图；
-       档 4 pdfplumber 两策略都 0 张 → 启发式密集数字簇，命中则截图为 table_image。
+    """表格提取：只定位表格区域并截图输出。
+
+    Markdown 表格无法表达合并单元格、多层表头、复杂三线表等常见论文表格。
+    因此 native 后端不再尝试把表格重建为 `table_md`，而是：
+      1. 用 pdfplumber lines/text 策略定位表格 bbox；
+      2. 检测到 bbox 后统一截图为 `table_image`；
+      3. 若 pdfplumber 未命中，继续用数字密集文本簇启发式定位并截图。
     """
     caps = ctx.capabilities
     if (
@@ -542,7 +544,7 @@ def _extract_tables(
     blocks: list[LayoutBlock] = []
     seq = seq_start
 
-    def _crop_as_table(bbox, idx, reason):
+    def _crop_as_table(bbox, asset_seq: int, reason: str, metadata: dict | None = None) -> LayoutBlock | None:
         try:
             png = _pdf.render_clip_png(doc, page_index, bbox, dpi=ctx.options.render_dpi)
         except Exception as e:
@@ -555,105 +557,73 @@ def _extract_tables(
                 provider="table_crop",
                 error=str(e),
             )
-            return False
+            return None
         try:
             rel = ctx.asset_manager.save_image(
-                page_index=page_index, seq=idx, image_bytes=png, kind="table"
+                page_index=page_index, seq=asset_seq, image_bytes=png, kind="table"
             )
-        except Exception:
-            return False
-        blocks.append(
-            LayoutBlock(
+        except Exception as e:
+            emit(
+                ctx,
+                "provider_error",
+                "extract",
+                level="warn",
                 page_index=page_index,
-                block_id=make_block_id(page_index, seq + len(blocks) - (len(blocks))),
-                block_type="table_image",
-                bbox=tuple(bbox),
-                asset_path=rel,
-                source="cropped",
+                provider="asset_manager.save_table",
+                error=str(e),
             )
-        )
+            return None
         emit(
             ctx,
             "degraded",
             "fallback",
-            level="warn",
+            level="info",
             page_index=page_index,
-            **{"from": "table_md", "to": "table_image", "reason": reason},
+            **{"from": "table_region", "to": "table_image", "reason": reason},
         )
-        return True
+        return LayoutBlock(
+            page_index=page_index,
+            block_id=make_block_id(page_index, seq + len(blocks)),
+            block_type="table_image",
+            bbox=tuple(bbox),
+            asset_path=rel,
+            source="cropped",
+            metadata=metadata or {},
+        )
 
     for idx, t in enumerate(tables, start=1):
         bbox = t["bbox"]
-        if t.get("strategy") == "lines" and _tab.is_reliable(t):
-            md = _tab.to_markdown(t)
-            blocks.append(
-                LayoutBlock(
-                    page_index=page_index,
-                    block_id=make_block_id(page_index, seq),
-                    block_type="table_md",
-                    bbox=bbox,
-                    markdown=md,
-                    source="native",
-                    metadata={
-                        "n_rows": t["n_rows"],
-                        "n_cols": t["n_cols"],
-                        "strategy": "lines",
-                    },
-                )
-            )
-            seq += 1
-        elif t.get("strategy") == "text" and _tab.is_reliable(t):
-            md = _tab.to_markdown(t)
-            blocks.append(
-                LayoutBlock(
-                    page_index=page_index,
-                    block_id=make_block_id(page_index, seq),
-                    block_type="table_md",
-                    bbox=bbox,
-                    markdown=md,
-                    source="native",
-                    metadata={
-                        "n_rows": t["n_rows"],
-                        "n_cols": t["n_cols"],
-                        "strategy": "text",
-                    },
-                )
-            )
-            seq += 1
-        else:
-            # 有 bbox 但不可靠 → 截图
-            if _crop_as_table(bbox, idx, "low_confidence"):
-                # 把 block_id 修正为当前 seq
-                blocks[-1] = LayoutBlock(
-                    page_index=page_index,
-                    block_id=make_block_id(page_index, seq),
-                    block_type="table_image",
-                    bbox=tuple(bbox),
-                    asset_path=blocks[-1].asset_path,
-                    source="cropped",
-                )
-                seq += 1
+        block = _crop_as_table(
+            bbox,
+            idx,
+            "detected_table_region",
+            {
+                "n_rows": t.get("n_rows"),
+                "n_cols": t.get("n_cols"),
+                "strategy": t.get("strategy"),
+            },
+        )
+        if block is not None:
+            blocks.append(block)
 
-    # 档 4：pdfplumber 全扑空 → 启发式"数字密集文本簇"
+    # pdfplumber 全扑空 → 启发式"数字密集文本簇"
     if not blocks:
         try:
             text_blocks = _pdf.extract_text_blocks(doc, page_index)
         except Exception:
             text_blocks = []
         region = _tab.heuristic_table_region(text_blocks)
-        if region is not None and _crop_as_table(region["bbox"], 1, "heuristic_density"):
-            blocks[-1] = LayoutBlock(
-                page_index=page_index,
-                block_id=make_block_id(page_index, seq),
-                block_type="table_image",
-                bbox=tuple(region["bbox"]),
-                asset_path=blocks[-1].asset_path,
-                source="cropped",
-                metadata={"heuristic_count": region["count"]},
+        if region is not None:
+            block = _crop_as_table(
+                region["bbox"],
+                1,
+                "heuristic_density",
+                {"heuristic_count": region["count"]},
             )
-            seq += 1
+            if block is not None:
+                blocks.append(block)
 
-    return blocks, seq
+    return blocks, seq_start + len(blocks)
 
 
 # =============================================================
