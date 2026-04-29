@@ -2,7 +2,7 @@
 
 遵循 [semver](https://semver.org/)；对外契约 = `pdf_to_markdown` 签名 + `SkillOptions` + `SkillResult` + 事件名。
 
-## 未发布 (Unreleased)
+## 0.4.1
 
 - **矢量图抓取**：针对 LaTeX/Beamer 导出的论文（Figure 是矢量绘制而非位图），
   新增 `providers.pdf_pymupdf.extract_vector_figures(doc, page)`，

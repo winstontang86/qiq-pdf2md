@@ -1,8 +1,8 @@
-# SKILL: pdf-to-markdown (qiq-pdf2md)
+# SKILL: qiq-pdf2md
 
 本 Skill 用于将 **PDF 本地转换为 Markdown**，在不依赖外部 API、大模型或云服务的前提下，尽量保留 PDF 中的**文字、图片、表格、公式和页面阅读顺序**。对于复杂论文、双栏排版、扫描版 PDF 等场景，会优先使用本地规则引擎与可选 OCR/版面增强能力；当表格、公式或扫描页无法稳定结构化还原时，会自动降级为对应区域截图或整页截图，确保输出结果不为空且资源引用可用。
 
-> **Version**: 0.4.0
+> **Version**: 0.4.1
 > **Category**: document-processing / local-only
 > **Entry point**: `pdf2md.adapters.entry:pdf_to_markdown`
 > **Companion metadata**: [`skill.yaml`](./skill.yaml)
