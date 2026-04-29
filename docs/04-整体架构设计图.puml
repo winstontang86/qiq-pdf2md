@@ -1,0 +1,175 @@
+@startuml PDF2MD_Overall_Architecture
+
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam defaultFontName Microsoft YaHei
+skinparam defaultFontSize 14
+skinparam ArrowColor #555555
+skinparam ComponentBorderColor #555555
+skinparam ComponentBackgroundColor #F8FAFC
+skinparam PackageBorderColor #64748B
+skinparam PackageBackgroundColor #F1F5F9
+skinparam DatabaseBackgroundColor #FEF3C7
+skinparam DatabaseBorderColor #D97706
+
+left to right direction
+
+title PDF2MD 整体架构设计图
+
+actor "用户" as User
+
+rectangle "输入" as Input {
+  component "PDF 文件" as PdfInput
+  component "转换配置\nConvertConfig" as ConfigInput
+}
+
+package "CLI 层" as CliLayer {
+  component "convert 命令" as ConvertCmd
+  component "quality-check 命令" as QualityCmd
+  component "inspect 命令" as InspectCmd
+}
+
+package "转换编排层" as OrchestrationLayer {
+  component "Converter\nconverter.py" as Converter
+  component "Task Context\ncontext.py" as Context
+  component "Config Loader\nconfig.py" as ConfigLoader
+}
+
+package "文档分析与页面分类层" as AnalyzeLayer {
+  component "DocumentAnalyzer\ndocument_analyzer.py" as DocumentAnalyzer
+  component "PageClassifier\npage_classifier.py" as PageClassifier
+}
+
+package "内容提取层\n规则引擎主路径" as ExtractLayer {
+  component "NativeExtractor\nnative_extractor.py" as NativeExtractor
+  component "OcrEngine\nocr_engine.py" as OcrEngine
+  component "ImageExtractor\nimage_extractor.py" as ImageExtractor
+  component "TableExtractor\ntable_extractor.py" as TableExtractor
+  component "FormulaDetector\nformula_detector.py" as FormulaDetector
+}
+
+package "可插拔增强层\n方案二能力" as PluginLayer {
+  interface "LayoutModelPlugin" as LayoutPlugin
+  component "Paddle Structure Plugin\nplugins/paddle_structure.py" as PaddlePlugin
+  component "其他本地版面分析插件" as OtherPlugin
+}
+
+package "统一布局模型" as ModelLayer {
+  component "LayoutBlock" as LayoutBlock
+  component "PageResult" as PageResult
+  component "QualityReport" as QualityReport
+}
+
+package "版面重建与输出层" as OutputLayer {
+  component "LayoutAnalyzer\nlayout_analyzer.py" as LayoutAnalyzer
+  component "ReadingOrderBuilder\nreading_order.py" as ReadingOrder
+  component "AssetManager\nasset_manager.py" as AssetManager
+  component "MarkdownWriter\nmarkdown_writer.py" as MarkdownWriter
+}
+
+package "质量闭环层" as QualityLayer {
+  component "QualityInspector\nquality_inspector.py" as QualityInspector
+  component "RetryManager\nretry_manager.py" as RetryManager
+  component "FallbackManager\nfallback.py" as FallbackManager
+}
+
+database "输出产物" as Artifacts {
+  component "output.md" as OutputMarkdown
+  component "output_assets/\n图片/表格截图/公式截图/整页兜底截图" as OutputAssets
+  component "quality_report.json" as OutputReport
+}
+
+User --> PdfInput : 提供
+User --> ConfigInput : 设置参数
+User --> ConvertCmd : 执行转换
+User --> QualityCmd : 独立质检
+User --> InspectCmd : 页面检查
+
+PdfInput --> ConvertCmd
+ConfigInput --> ConvertCmd
+ConfigInput --> ConfigLoader
+
+ConvertCmd --> Converter
+QualityCmd --> QualityInspector
+InspectCmd --> DocumentAnalyzer
+InspectCmd --> PageClassifier
+
+Converter --> Context : 初始化任务上下文
+Converter --> ConfigLoader : 加载配置
+Converter --> DocumentAnalyzer : 文档级分析
+DocumentAnalyzer --> PageClassifier : 页面分类策略
+
+PageClassifier --> NativeExtractor : 原生文字页/混合页
+PageClassifier --> OcrEngine : 扫描页/OCR 重试
+PageClassifier --> LayoutPlugin : 复杂页可选增强
+
+LayoutPlugin <|.. PaddlePlugin
+LayoutPlugin <|.. OtherPlugin
+PaddlePlugin --> LayoutBlock : 返回增强布局块
+OtherPlugin --> LayoutBlock : 返回增强布局块
+
+NativeExtractor --> LayoutBlock : 文本/图片候选
+OcrEngine --> LayoutBlock : OCR 文本块
+ImageExtractor --> LayoutBlock : 图片块/截图块
+TableExtractor --> LayoutBlock : 表格块/表格截图块
+FormulaDetector --> LayoutBlock : 公式块/公式截图块
+
+NativeExtractor --> ImageExtractor : 图片提取或区域截图
+NativeExtractor --> TableExtractor : 表格候选区域
+NativeExtractor --> FormulaDetector : 公式候选区域
+OcrEngine --> TableExtractor : 扫描表格候选
+OcrEngine --> FormulaDetector : 扫描公式候选
+
+LayoutBlock --> PageResult : 汇总页面结果
+PageResult --> LayoutAnalyzer : 版面结构分析
+LayoutAnalyzer --> ReadingOrder : 栏结构/跨栏块/图表关系
+ReadingOrder --> MarkdownWriter : 有序内容块
+MarkdownWriter --> AssetManager : 写入资源引用
+AssetManager --> OutputAssets : 保存资源文件
+MarkdownWriter --> OutputMarkdown : 写入 Markdown
+
+OutputMarkdown --> QualityInspector : 检查 Markdown 结构和内容覆盖
+OutputAssets --> QualityInspector : 检查资源完整性
+PageResult --> QualityInspector : 检查页面耗时和块级质量
+QualityInspector --> QualityReport : 生成质量报告
+QualityReport --> OutputReport : 保存报告
+
+QualityInspector --> RetryManager : 不达标时生成问题列表
+RetryManager --> NativeExtractor : 局部重试文本/图片
+RetryManager --> OcrEngine : OCR 重试
+RetryManager --> TableExtractor : 表格重试或转截图
+RetryManager --> FormulaDetector : 公式重试或转截图
+RetryManager --> LayoutPlugin : 可选启用增强插件
+RetryManager --> FallbackManager : 超过重试次数或不可恢复
+FallbackManager --> LayoutBlock : 区域截图/整页截图兜底
+FallbackManager --> AssetManager : 保存兜底资源
+
+QualityInspector --> OutputMarkdown : 通过后确认最终结果
+
+note right of ExtractLayer
+  主路径以规则引擎和本地 OCR 为主：
+  - PyMuPDF
+  - pdfplumber
+  - Camelot
+  - Tesseract OCR
+  - OpenCV / Pillow
+end note
+
+note right of PluginLayer
+  增强能力可插拔：
+  仅在复杂页、扫描页、
+  或质量检测不达标时启用。
+  插件失败不能阻断主流程。
+end note
+
+note bottom of QualityLayer
+  质量闭环负责：
+  内容覆盖率、阅读顺序、资源完整性、
+  表格质量、公式质量、OCR 质量、性能达标。
+  不通过则局部重试，最终降级兜底。
+end note
+
+@enduml
