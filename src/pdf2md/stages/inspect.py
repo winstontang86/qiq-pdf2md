@@ -21,12 +21,13 @@ if TYPE_CHECKING:
     from pdf2md.core.models import TaskContext
 
 
-# 权重（与 docs/02 §9 对齐）
+# 权重（V2.4 · 保真优先：新增 images 维度，略降 coverage/ordering 权重）
 _WEIGHTS = {
-    "coverage": 30,
+    "coverage": 25,
     "assets": 15,
-    "ordering": 20,
+    "ordering": 15,
     "tables": 10,
+    "images": 10,
     "formulas": 10,
     "ocr": 10,
     "performance": 5,
@@ -138,17 +139,74 @@ def _score_ordering(
 def _score_tables(
     ctx: "TaskContext", blocks: list[LayoutBlock]
 ) -> tuple[float, list[QualityIssue]]:
-    """表格：截图输出视为可接受结果，不再因未重建 Markdown 扣分。
+    """表格：V2.4 起表格固定为 `table_image`，评估侧重截图覆盖质量。
 
-    复杂 PDF 表格常包含合并单元格、多层表头和密集数值，Markdown 无法可靠表达。
-    native 后端以 `table_image` 作为默认表格产物；是否漏表由后续图形覆盖、资源完整性等
-    独立检查负责。
+    评分原则：
+      - 没有表格块视为无表格页，返回 1.0；
+      - 所有 table_image 的 asset_path 存在且 bbox 合法 → 满分；
+      - 否则返回低分并生成对应 issue（由 `_score_assets` 负责资源完整性）。
     """
-    table_types = {"table_md", "table_html", "table_image"}
-    tbs = [b for b in blocks if b.block_type in table_types]
+    tbs = [b for b in blocks if b.block_type == "table_image"]
     if not tbs:
         return 1.0, []
-    return 1.0, []
+    issues: list[QualityIssue] = []
+    bad = 0
+    for b in tbs:
+        x0, y0, x1, y1 = b.bbox
+        if x1 <= x0 or y1 <= y0:
+            bad += 1
+            issues.append(
+                QualityIssue(
+                    page_index=b.page_index,
+                    code="TABLE_CROP_TOO_SMALL",
+                    message=(
+                        f"第 {b.page_index + 1} 页 table_image 的 bbox 非法，"
+                        "疑似定位失败，已记录供 Agent 决策"
+                    ),
+                    severity="medium",
+                    retry_action="rerun_table_with_image_fallback",
+                )
+            )
+    score = 1.0 - (bad / max(1, len(tbs))) * 0.5
+    return max(0.6, score), issues
+
+
+def _score_images(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> tuple[float, list[QualityIssue]]:
+    """图片：V2.4 图片质量门控评分。
+
+    规则：
+      - 无图片块视为无图页，返回 1.0；
+      - 所有 image 块的 asset_path 存在即得基础分；
+      - fallback_crop 记录性 issue（低严重度），不大幅扣分；
+      - native_image 质量门控不通过 / 保存失败由 _score_assets 捕获。
+    """
+    imgs = [b for b in blocks if b.block_type == "image"]
+    if not imgs:
+        return 1.0, []
+    issues: list[QualityIssue] = []
+    fallback_count = 0
+    for b in imgs:
+        meta = b.metadata or {}
+        if meta.get("fallback_reason"):
+            fallback_count += 1
+            issues.append(
+                QualityIssue(
+                    page_index=b.page_index,
+                    code="IMAGE_FALLBACK_CROP_USED",
+                    message=(
+                        f"第 {b.page_index + 1} 页图片通过区域截图兜底"
+                        f"（原因：{meta.get('fallback_reason')}）"
+                    ),
+                    severity="low",
+                    retry_action=None,
+                )
+            )
+    # fallback 本身不算缺陷，只是记录性质；少量不扣分
+    ratio = fallback_count / max(1, len(imgs))
+    score = 1.0 - min(0.2, ratio * 0.1)
+    return max(0.7, score), issues
 
 
 def _score_ocr(
@@ -571,6 +629,9 @@ def run(
     table_score, table_issues = _score_tables(ctx, blocks)
     issues.extend(table_issues)
 
+    image_score, image_issues = _score_images(ctx, blocks)
+    issues.extend(image_issues)
+
     ocr_score, ocr_issues = _score_ocr(ctx, blocks)
     issues.extend(ocr_issues)
 
@@ -597,6 +658,7 @@ def run(
         "assets": asset_score,
         "ordering": order_score,
         "tables": table_score,
+        "images": image_score,
         "formulas": formula_score,
         "ocr": ocr_score,
         "performance": perf_score,

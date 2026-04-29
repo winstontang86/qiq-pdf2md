@@ -26,6 +26,8 @@ BlockType = Literal[
     "text",
     "heading",
     "image",
+    # V2.4 起主流程只生成 table_image；保留 table_md/table_html 字面量以
+    # 兼容旧快照与外部自定义扩展，但 extract/compose 不再主动产生这些类型。
     "table_md",
     "table_html",
     "table_image",
@@ -35,7 +37,18 @@ BlockType = Literal[
     "page_fallback",
 ]
 
-BlockSource = Literal["native", "ocr", "cropped", "fallback", "plugin"]
+BlockSource = Literal[
+    "native",
+    "ocr",
+    "cropped",
+    "fallback",
+    "plugin",
+    # V2.4 新增：图片质量门控的来源标签
+    "native_image",       # 可靠单张原始位图
+    "region_crop",        # 区域截图（矢量/复合/多位图）
+    "fallback_crop",      # 原图提取失败或质量不过关而截图
+    "vector_crop",        # 仅含矢量的复合区域（历史命名，继续沿用）
+]
 
 Status = Literal["ok", "partial", "failed"]
 Tier = Literal["basic", "standard", "enhanced"]
@@ -86,6 +99,7 @@ RetryActionKind = Literal[
     "rerun_table_with_image_fallback",
     "rerun_formula_as_image",
     "rerun_image_extraction",
+    "rerun_image_as_crop",
     "rerun_ocr_higher_dpi",
     "rerun_alt_reading_order",
     "fullpage_fallback",
@@ -172,15 +186,28 @@ class SkillOptions:
     max_seconds: int = 3600
     max_seconds_per_page: int = 30
     soft_timeout_seconds: int = 25
-    enable_ocr: bool = True
+    enable_ocr: bool = True                    # 仅用于扫描页/低覆盖正文 OCR
     enable_layout_model: bool = False
-    enable_table_structure: bool = True
+    enable_table_structure: bool = True        # 表格区域检测开关；输出始终是 table_image
     enable_formula_crop: bool = True
     # 矢量图形聚合截图（LaTeX/Beamer 论文的 Figure 常是矢量，不是位图）
     enable_vector_figure_crop: bool = True
     # 启用 FigureRegion 统一通道（B 方案）：把 image+drawings 整块合并后截图
     # 关闭时回退到旧的 extract_images + extract_vector_figures 各自为政的行为
     enable_figure_regions: bool = True
+    # V2.4 保真优先：
+    # - 表格固定 image_only；off 时不输出表格块（Agent 可用于仅要正文场景）
+    # - 图片 auto_quality_gate：可靠单张位图保原图，否则区域截图
+    #   crop_only：一律区域截图；native_only：强行保留原图（不推荐）
+    table_strategy: Literal["image_only", "off"] = "image_only"
+    image_strategy: Literal["auto_quality_gate", "crop_only", "native_only"] = "auto_quality_gate"
+    # 图片质量门控阈值；低于该分直接走 fallback_crop
+    image_quality_threshold: float = 0.85
+    # 图片质量门控最小面积比例（占页面面积比例），低于视为噪声
+    image_min_area_ratio: float = 0.002
+    # 表格截图与 figure 区域截图的渲染 DPI
+    table_render_dpi: int = 220
+    figure_render_dpi: int = 220
     # References 之后的页面默认不输出（A 方案）
     truncate_at_references: bool = True
     quality_threshold: float = 0.90

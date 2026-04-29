@@ -287,24 +287,101 @@ def _extract_ocr_text(
 def _extract_images(
     ctx: "TaskContext", doc, page_index: int, seq_start: int
 ) -> tuple[list[LayoutBlock], int]:
-    """图片提取。
+    """图片提取（V2.4 保真优先）。
 
     默认走 **FigureRegion 统一通道**（B 方案）：
       把位图 (get_images) 与矢量 (get_drawings) 合并到同一套聚类，
-      相邻 (gap<=40pt) 的组件合并成一个"图区域"；整块截图输出单个 image 块。
-      同一区域内的位图和矢量元素不再各自产出块，避免 Figure 被拆碎。
+      相邻 (gap<=40pt) 的组件合并成一个"图区域"。
 
-    若 `enable_figure_regions=False`，回退到老路径（原图 + 矢量聚类各自输出）。
+    图片质量门控（image_strategy="auto_quality_gate"，默认）：
+      - 单张纯位图 + 原图字节存在：优先保留原图；再做尺寸 / 面积 / 保存成功性检查；
+        通过则 source="native_image"，不通过则退回区域截图，source="fallback_crop"。
+      - 复合区域 / 矢量图 / 多位图：直接区域截图，source="region_crop"
+        （仅含矢量的区域仍标记 "vector_crop"，保留 compose 阶段的 shadow 去重语义）。
+
+    其它 image_strategy：
+      - "crop_only"：一律区域截图；
+      - "native_only"：强行保留原图（失败仍会退为截图）。
+
+    若 `enable_figure_regions=False`，回退到旧路径（原图 + 矢量聚类各自输出）。
     """
     if getattr(ctx.options, "enable_figure_regions", True):
         return _extract_images_regions(ctx, doc, page_index, seq_start)
     return _extract_images_legacy(ctx, doc, page_index, seq_start)
 
 
+def _evaluate_image_quality(
+    ctx: "TaskContext",
+    doc,
+    page_index: int,
+    region: dict,
+    asset_rel_path: str | None,
+) -> tuple[bool, float, str]:
+    """评估原生图片提取质量。
+
+    规则（任一失败即不通过）：
+      - asset_rel_path 必须存在；
+      - 资产文件非空，大小 >= 256 字节；
+      - bbox 面积占页面比例 >= options.image_min_area_ratio；
+      - bbox 合法（x1 > x0 and y1 > y0）。
+    返回 (passed, score, reason)，score 取 [0,1]。
+    """
+    import os
+
+    from pdf2md.providers import pdf_pymupdf as _pdf
+
+    bbox = region.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+    x0, y0, x1, y1 = bbox
+    if not (x1 > x0 and y1 > y0):
+        return False, 0.0, "invalid_bbox"
+
+    if not asset_rel_path:
+        return False, 0.0, "asset_not_saved"
+
+    assert ctx.asset_manager is not None
+    abs_path = os.path.join(ctx.assets_dir, asset_rel_path)
+    if not os.path.exists(abs_path):
+        return False, 0.0, "asset_missing"
+    try:
+        size = os.path.getsize(abs_path)
+    except OSError:
+        return False, 0.0, "asset_unreadable"
+    if size < 256:
+        return False, 0.2, "asset_too_small"
+
+    try:
+        page_bbox = _pdf.get_page_bbox(doc, page_index)
+    except Exception:
+        page_bbox = None
+    area_ratio = 1.0
+    if page_bbox is not None:
+        pw = max(1.0, page_bbox[2] - page_bbox[0])
+        ph = max(1.0, page_bbox[3] - page_bbox[1])
+        area_ratio = max(0.0, (x1 - x0) * (y1 - y0) / (pw * ph))
+
+    min_ratio = getattr(ctx.options, "image_min_area_ratio", 0.002)
+    if area_ratio < min_ratio:
+        return False, 0.3, f"area_ratio_below_{min_ratio}"
+
+    # 综合打分：基础分 0.6 + 面积比例加成 + 资产体积加成
+    score = 0.6 + min(0.3, area_ratio * 10.0) + min(0.1, size / 1_000_000.0)
+    score = float(min(1.0, score))
+    threshold = getattr(ctx.options, "image_quality_threshold", 0.85)
+    if score < threshold:
+        return False, score, f"score_below_{threshold}"
+    return True, score, "ok"
+
+
 def _extract_images_regions(
     ctx: "TaskContext", doc, page_index: int, seq_start: int
 ) -> tuple[list[LayoutBlock], int]:
-    """FigureRegion 通道：位图 + 矢量统一聚合后整块输出。"""
+    """FigureRegion 通道：位图 + 矢量统一聚合后整块输出。
+
+    V2.4 改动：
+      - 引入 image_strategy 控制原图/截图优先级；
+      - 单张纯位图走原图路径后，通过质量门控决定是否保留；
+      - 区域截图默认 DPI 由 options.figure_render_dpi 控制。
+    """
     from pdf2md.providers import pdf_pymupdf as _pdf
 
     assert ctx.asset_manager is not None
@@ -325,17 +402,25 @@ def _extract_images_regions(
         )
         regions = []
 
+    strategy = getattr(ctx.options, "image_strategy", "auto_quality_gate")
+    figure_dpi = getattr(ctx.options, "figure_render_dpi", ctx.options.render_dpi)
+
     for i, reg in enumerate(regions, start=1):
         bbox = reg["bbox"]
         rel: str | None = None
-        source: str = "native"
+        source: str = "native_image"
+        asset_mode: str = "region_crop"
+        quality_score: float = 1.0
+        fallback_reason: str | None = None
 
-        # 只含一张 raster 且没矢量 → 优先直接保留原图字节
-        if (
+        is_pure_single_raster = bool(
             reg.get("raw_image_bytes")
             and not reg["has_vector"]
             and reg["raster_count"] == 1
-        ):
+        )
+
+        # 1) 先尝试保留原图（仅纯单张位图，且策略允许）
+        if strategy != "crop_only" and is_pure_single_raster:
             try:
                 rel = ctx.asset_manager.save_image(
                     page_index=page_index,
@@ -343,15 +428,39 @@ def _extract_images_regions(
                     image_bytes=reg["raw_image_bytes"],
                     kind="img",
                 )
-                source = "native"
             except Exception:
                 rel = None
 
-        # 复合区域 / 保存原图失败 → 整块截图
+            if rel is not None and strategy == "auto_quality_gate":
+                passed, score, reason = _evaluate_image_quality(
+                    ctx, doc, page_index, reg, rel
+                )
+                quality_score = score
+                if not passed:
+                    rel = None  # 清掉原图结果；进入 fallback 截图分支
+                    fallback_reason = reason
+                    emit(
+                        ctx,
+                        "degraded",
+                        "fallback",
+                        level="info",
+                        page_index=page_index,
+                        **{
+                            "from": "native_image",
+                            "to": "fallback_crop",
+                            "reason": reason,
+                            "score": round(score, 3),
+                        },
+                    )
+                else:
+                    asset_mode = "native_image"
+                    source = "native_image"
+
+        # 2) 复合区域 / 矢量 / 多位图 / 原图被退回：统一区域截图
         if rel is None:
             try:
                 png = _pdf.render_clip_png(
-                    doc, page_index, bbox, dpi=ctx.options.render_dpi
+                    doc, page_index, bbox, dpi=figure_dpi
                 )
                 rel = ctx.asset_manager.save_image(
                     page_index=page_index,
@@ -359,8 +468,14 @@ def _extract_images_regions(
                     image_bytes=png,
                     kind="figure",
                 )
-                # 标识 source：复合区域用 vector_crop（即使含 raster），便于 compose 做 shadow 去重
-                source = "vector_crop"
+                if reg["has_vector"] or reg["drawing_count"] > 0:
+                    # 仅含矢量/矢量+位图的复合区域：compose 需要 shadow 去重语义
+                    source = "vector_crop"
+                    asset_mode = "region_crop"
+                else:
+                    # 多位图组合或原图退回：标记为 fallback_crop
+                    source = "fallback_crop" if fallback_reason else "region_crop"
+                    asset_mode = "region_crop"
                 emit(
                     ctx,
                     "degraded",
@@ -370,7 +485,7 @@ def _extract_images_regions(
                     **{
                         "from": "figure_region",
                         "to": "image_crop",
-                        "reason": "composite_region",
+                        "reason": fallback_reason or "composite_region",
                         "has_raster": reg["has_raster"],
                         "has_vector": reg["has_vector"],
                         "drawing_count": reg["drawing_count"],
@@ -401,6 +516,9 @@ def _extract_images_regions(
                     "has_vector": reg["has_vector"],
                     "drawing_count": reg["drawing_count"],
                     "raster_count": reg["raster_count"],
+                    "asset_mode": asset_mode,
+                    "quality_score": round(quality_score, 3),
+                    "fallback_reason": fallback_reason,
                 },
             )
         )
@@ -520,14 +638,22 @@ def _extract_images_legacy(
 def _extract_tables(
     ctx: "TaskContext", doc, page_index: int, seq_start: int
 ) -> tuple[list[LayoutBlock], int]:
-    """表格提取：只定位表格区域并截图输出。
+    """表格提取（V2.4 · image-only）：只定位表格区域并截图输出。
 
-    Markdown 表格无法表达合并单元格、多层表头、复杂三线表等常见论文表格。
-    因此 native 后端不再尝试把表格重建为 `table_md`，而是：
-      1. 用 pdfplumber lines/text 策略定位表格 bbox；
-      2. 检测到 bbox 后统一截图为 `table_image`；
-      3. 若 pdfplumber 未命中，继续用数字密集文本簇启发式定位并截图。
+    架构决策：表格统一以 `table_image` 形式插入 Markdown，不尝试 OCR 或重建
+    Markdown/HTML 表格。原因是合并单元格、多层表头、脚注、数学符号等复杂结构
+    强行转 Markdown 容易失真，甚至误导用户。
+
+    流程：
+      1. pdfplumber lines/text 策略定位表格 bbox（`table_pdfplumber.extract_tables`）；
+      2. 成功定位后统一截图为 `table_image`（DPI 由 options.table_render_dpi 控制）；
+      3. 若 pdfplumber 全部扑空，继续用数字密集文本簇启发式定位并截图；
+      4. `options.table_strategy == "off"` 时直接返回空列表。
     """
+    # 表格策略 off：一律不输出表格块（Agent 仅要正文时使用）
+    if getattr(ctx.options, "table_strategy", "image_only") == "off":
+        return [], seq_start
+
     caps = ctx.capabilities
     if (
         caps is None
@@ -543,10 +669,11 @@ def _extract_tables(
     assert ctx.asset_manager is not None
     blocks: list[LayoutBlock] = []
     seq = seq_start
+    table_dpi = getattr(ctx.options, "table_render_dpi", ctx.options.render_dpi)
 
     def _crop_as_table(bbox, asset_seq: int, reason: str, metadata: dict | None = None) -> LayoutBlock | None:
         try:
-            png = _pdf.render_clip_png(doc, page_index, bbox, dpi=ctx.options.render_dpi)
+            png = _pdf.render_clip_png(doc, page_index, bbox, dpi=table_dpi)
         except Exception as e:
             emit(
                 ctx,
@@ -581,6 +708,9 @@ def _extract_tables(
             page_index=page_index,
             **{"from": "table_region", "to": "table_image", "reason": reason},
         )
+        table_metadata = dict(metadata or {})
+        table_metadata.setdefault("strategy", "image_only")
+        table_metadata.setdefault("region_source", reason)
         return LayoutBlock(
             page_index=page_index,
             block_id=make_block_id(page_index, seq + len(blocks)),
@@ -588,7 +718,7 @@ def _extract_tables(
             bbox=tuple(bbox),
             asset_path=rel,
             source="cropped",
-            metadata=metadata or {},
+            metadata=table_metadata,
         )
 
     for idx, t in enumerate(tables, start=1):

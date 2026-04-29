@@ -23,7 +23,7 @@ LayoutBlock
 
 1. **所有子类结构几乎相同**：都带 `bbox / content / markdown / asset_path / confidence / source / metadata`，差异只在 `block_type` 的语义；
 2. **新增类型成本高**：未来加"代码块 / 引用块 / 列表块 / 脚注块"都要新建类、改类层级、调整序列化；
-3. **类型分派并不是多态**：90% 的"根据类型不同行为"发生在 `compose.py` 的渲染逻辑里（`text → 正文段落`、`table_md → md 表格`、`formula_image → 图片引用`），用 `if isinstance(...)` 链比用 `match block_type:` 反而更啰嗦。
+3. **类型分派并不是多态**：90% 的"根据类型不同行为"发生在 `compose.py` 的渲染逻辑里（`text → 正文段落`、`table_image → 图片引用`、`formula_image → 图片引用`），用 `if isinstance(...)` 链比用 `match block_type:` 反而更啰嗦。
 4. **JSON 序列化困难**：继承层级给 Agent 返回数据时需要额外的类型标签（`__type__`）或自定义编码器。
 
 我们考虑过：
@@ -40,7 +40,7 @@ LayoutBlock
 BlockType = Literal[
     "text", "heading",
     "image",
-    "table_md", "table_html", "table_image",
+    "table_image",  # V2.4 主流程唯一表格输出类型；table_md/table_html 已废弃
     "formula_text", "formula_image",
     "page_fallback",
 ]

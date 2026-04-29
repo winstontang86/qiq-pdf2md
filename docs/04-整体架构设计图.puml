@@ -1,4 +1,4 @@
-@startuml PDF2MD_Overall_Architecture_V2_3
+@startuml PDF2MD_Overall_Architecture_V2_4
 
 !theme plain
 skinparam backgroundColor #FFFFFF
@@ -19,7 +19,7 @@ skinparam InterfaceBorderColor #4338CA
 
 left to right direction
 
-title PDF2MD 整体架构设计图 V2.3 · Skill-First · 中小型 Skill 精简形态
+title PDF2MD 整体架构设计图 V2.4 · 保真优先 · Skill-First 精简形态
 
 actor "人类用户\n(CLI)" as User
 actor "智能体\nWorkBuddy / OpenClaw" as Agent
@@ -42,7 +42,7 @@ package "L2 · Pipeline 层 (单向流水线, 无内部重试循环)" as L2 {
   component "pipeline.py\nrun(ctx) + maybe_single_retry()\n+ _detect_capabilities() (私有)\n+ _build_document_profile() (私有)\n+ TaskBudget 60min" as Pipeline
 
   package "stages/ (三个 Stage)" as Stages {
-    component "extract.py\n文本/图/表/公式/OCR\n含自兜底" as Extract
+    component "extract.py\n文本/图片质量门控/表格截图/公式/OCR\n含自兜底" as Extract
     component "compose.py\n阅读顺序 + md_writer" as Compose
     component "inspect.py\n只报告 不循环" as Inspect
   }
@@ -58,14 +58,14 @@ component "observability.py\nObservabilityEvent\nnew_trace_id / emit / stage_tim
 
 package "L0 · Providers 层 (可选依赖薄封装)" as L0 {
   component "pdf_pymupdf.py\n必选" as PdfProvider
-  component "table_pdfplumber.py\n可选" as TableProvider
-  component "ocr_tesseract.py\n可选" as OcrProvider
-  component "layout_paddle.py\n可选" as PaddleProvider
+  component "table_pdfplumber.py\n可选\n仅表格区域定位" as TableProvider
+  component "ocr_tesseract.py\n可选\n扫描页正文 OCR" as OcrProvider
+  component "layout_paddle.py\n可选\n版面区域辅助" as PaddleProvider
 }
 
 database "输出产物" as Artifacts {
   component "output.md" as OutputMd
-  component "output_assets/\n图片 表格截图 公式截图 整页兜底" as OutputAssets
+  component "output_assets/\n可靠原图 区域截图 表格截图 公式截图 整页兜底" as OutputAssets
   component "quality_report.json" as OutputReport
   component "pdf2md.log (JSON)\n每事件一行 含 trace_id" as LogFile
   component "SkillResult\n(返回值, 供 Agent 解析)\n含 trace_id/events/stage_timings" as SkillResultOut
@@ -131,6 +131,8 @@ note right of L2
   关键不变量:
   - Pipeline 单向无循环 (ADR-002)
   - TaskBudget <= 60 分钟, 超预算剩余页走整页截图
+  - 表格固定 image-only, 不做内容识别
+  - 图片经质量门控, 不合格直接区域截图
   - 每个 Stage 幂等
   - retry_on_low_quality=True 仅允许一次针对性重试
   - analyze 合入 pipeline 私有函数 (ADR-008),
@@ -177,11 +179,12 @@ note bottom of L1
 end note
 
 note top of L2
-  V2.3 精简三合一 (ADR-008):
+  V2.4 继承 V2.3 精简三合一:
   - capabilities.py 下沉为 pipeline 私有函数
   - stages/analyze.py 合并到 pipeline 私有函数
   - adapters/ 两文件合并为 entry.py 单文件
-  模块数: 11 -> 8 个导入路径
+  - 表格 image-only, 图片质量门控
+  模块数保持 8 个导入路径
 end note
 
 @enduml
