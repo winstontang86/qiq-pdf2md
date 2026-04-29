@@ -1,4 +1,4 @@
-@startuml PDF2MD_Overall_Architecture
+@startuml PDF2MD_Overall_Architecture_V2_3
 
 !theme plain
 skinparam backgroundColor #FFFFFF
@@ -14,162 +14,174 @@ skinparam PackageBorderColor #64748B
 skinparam PackageBackgroundColor #F1F5F9
 skinparam DatabaseBackgroundColor #FEF3C7
 skinparam DatabaseBorderColor #D97706
+skinparam InterfaceBackgroundColor #E0E7FF
+skinparam InterfaceBorderColor #4338CA
 
 left to right direction
 
-title PDF2MD 整体架构设计图
+title PDF2MD 整体架构设计图 V2.3 · Skill-First · 中小型 Skill 精简形态
 
-actor "用户" as User
+actor "人类用户\n(CLI)" as User
+actor "智能体\nWorkBuddy / OpenClaw" as Agent
 
 rectangle "输入" as Input {
   component "PDF 文件" as PdfInput
-  component "转换配置\nConvertConfig" as ConfigInput
+  component "SkillOptions\n(max_seconds=3600\nlog_level / include_events)" as OptionsInput
 }
 
-package "CLI 层" as CliLayer {
-  component "convert 命令" as ConvertCmd
-  component "quality-check 命令" as QualityCmd
-  component "inspect 命令" as InspectCmd
+package "Skill 元数据 (根目录)" as MetaLayer {
+  component "SKILL.md\n自描述: WHEN/WHAT/NOT" as SkillMd
+  component "skill.yaml\n机器可读元数据" as SkillYaml
 }
 
-package "转换编排层" as OrchestrationLayer {
-  component "Converter\nconverter.py" as Converter
-  component "Task Context\ncontext.py" as Context
-  component "Config Loader\nconfig.py" as ConfigLoader
+package "L3 · Adapter 层 (单文件双入口, ADR-008)" as L3 {
+  component "adapters/entry.py\npdf_to_markdown()  \u2190 Skill API\nmain(argv)  \u2190 CLI\n--retry-until-pass" as Entry
 }
 
-package "文档分析与页面分类层" as AnalyzeLayer {
-  component "DocumentAnalyzer\ndocument_analyzer.py" as DocumentAnalyzer
-  component "PageClassifier\npage_classifier.py" as PageClassifier
+package "L2 · Pipeline 层 (单向流水线, 无内部重试循环)" as L2 {
+  component "pipeline.py\nrun(ctx) + maybe_single_retry()\n+ _detect_capabilities() (私有)\n+ _build_document_profile() (私有)\n+ TaskBudget 60min" as Pipeline
+
+  package "stages/ (三个 Stage)" as Stages {
+    component "extract.py\n文本/图/表/公式/OCR\n含自兜底" as Extract
+    component "compose.py\n阅读顺序 + md_writer" as Compose
+    component "inspect.py\n只报告 不循环" as Inspect
+  }
 }
 
-package "内容提取层\n规则引擎主路径" as ExtractLayer {
-  component "NativeExtractor\nnative_extractor.py" as NativeExtractor
-  component "OcrEngine\nocr_engine.py" as OcrEngine
-  component "ImageExtractor\nimage_extractor.py" as ImageExtractor
-  component "TableExtractor\ntable_extractor.py" as TableExtractor
-  component "FormulaDetector\nformula_detector.py" as FormulaDetector
+package "L1 · Core 领域层 (3 个文件)" as L1 {
+  component "core/models.py\nSkillOptions / SkillResult\nLayoutBlock / BlockType\nPageResult / QualityReport\nQualityIssue / RetryAction\nTaskContext / TaskBudget\nCapabilities / DocumentProfile" as Models
+  component "core/assets.py\nAssetManager\n(有状态, 文件 IO)" as AssetsMod
+  component "core/ordering.py\n阅读顺序算法\n(纯函数)" as OrderingMod
 }
 
-package "可插拔增强层\n方案二能力" as PluginLayer {
-  interface "LayoutModelPlugin" as LayoutPlugin
-  component "Paddle Structure Plugin\nplugins/paddle_structure.py" as PaddlePlugin
-  component "其他本地版面分析插件" as OtherPlugin
-}
+component "observability.py\nObservabilityEvent\nnew_trace_id / emit / stage_timer\n=> JSON 日志 + SkillResult.events\n+ stage_timings" as Observability #E0E7FF
 
-package "统一布局模型" as ModelLayer {
-  component "LayoutBlock" as LayoutBlock
-  component "PageResult" as PageResult
-  component "QualityReport" as QualityReport
-}
-
-package "版面重建与输出层" as OutputLayer {
-  component "LayoutAnalyzer\nlayout_analyzer.py" as LayoutAnalyzer
-  component "ReadingOrderBuilder\nreading_order.py" as ReadingOrder
-  component "AssetManager\nasset_manager.py" as AssetManager
-  component "MarkdownWriter\nmarkdown_writer.py" as MarkdownWriter
-}
-
-package "质量闭环层" as QualityLayer {
-  component "QualityInspector\nquality_inspector.py" as QualityInspector
-  component "RetryManager\nretry_manager.py" as RetryManager
-  component "FallbackManager\nfallback.py" as FallbackManager
+package "L0 · Providers 层 (可选依赖薄封装)" as L0 {
+  component "pdf_pymupdf.py\n必选" as PdfProvider
+  component "table_pdfplumber.py\n可选" as TableProvider
+  component "ocr_tesseract.py\n可选" as OcrProvider
+  component "layout_paddle.py\n可选" as PaddleProvider
 }
 
 database "输出产物" as Artifacts {
-  component "output.md" as OutputMarkdown
-  component "output_assets/\n图片/表格截图/公式截图/整页兜底截图" as OutputAssets
+  component "output.md" as OutputMd
+  component "output_assets/\n图片 表格截图 公式截图 整页兜底" as OutputAssets
   component "quality_report.json" as OutputReport
+  component "pdf2md.log (JSON)\n每事件一行 含 trace_id" as LogFile
+  component "SkillResult\n(返回值, 供 Agent 解析)\n含 trace_id/events/stage_timings" as SkillResultOut
 }
 
-User --> PdfInput : 提供
-User --> ConfigInput : 设置参数
-User --> ConvertCmd : 执行转换
-User --> QualityCmd : 独立质检
-User --> InspectCmd : 页面检查
+' === 调用路径 ===
+Agent --> Entry : pdf_to_markdown()
+User --> Entry : main(argv)
+PdfInput --> Entry
+OptionsInput --> Entry
+Entry ..> SkillMd : 引用自描述
+Entry ..> SkillYaml : 引用元数据
 
-PdfInput --> ConvertCmd
-ConfigInput --> ConvertCmd
-ConfigInput --> ConfigLoader
+' === Pipeline 层 ===
+Entry --> Pipeline : run(ctx)
+Pipeline --> Extract
+Pipeline --> Compose
+Pipeline --> Inspect
 
-ConvertCmd --> Converter
-QualityCmd --> QualityInspector
-InspectCmd --> DocumentAnalyzer
-InspectCmd --> PageClassifier
+' === pipeline 内部私有函数对 providers 的探测 ===
+Pipeline --> PdfProvider : _detect_capabilities\n_build_document_profile
+Pipeline --> TableProvider : _detect_capabilities
+Pipeline --> OcrProvider : _detect_capabilities
+Pipeline --> PaddleProvider : _detect_capabilities
 
-Converter --> Context : 初始化任务上下文
-Converter --> ConfigLoader : 加载配置
-Converter --> DocumentAnalyzer : 文档级分析
-DocumentAnalyzer --> PageClassifier : 页面分类策略
+' === Stage 对 Provider 的使用 ===
+Extract --> PdfProvider
+Extract --> TableProvider
+Extract --> OcrProvider
+Extract --> PaddleProvider : 仅在 enhanced tier 且启用
 
-PageClassifier --> NativeExtractor : 原生文字页/混合页
-PageClassifier --> OcrEngine : 扫描页/OCR 重试
-PageClassifier --> LayoutPlugin : 复杂页可选增强
+' === Stage 对 Core 的使用 ===
+Extract ..> Models
+Compose ..> Models
+Compose ..> OrderingMod : 阅读顺序
+Compose ..> AssetsMod : 写资源
+Inspect ..> Models
+Pipeline ..> Models
 
-LayoutPlugin <|.. PaddlePlugin
-LayoutPlugin <|.. OtherPlugin
-PaddlePlugin --> LayoutBlock : 返回增强布局块
-OtherPlugin --> LayoutBlock : 返回增强布局块
+' === 可观测性横切 (ADR-005) ===
+Entry -[#4338CA,dashed]-> Observability : emit pipeline_*
+Pipeline -[#4338CA,dashed]-> Observability : stage_timer (含 analyze)\nemit capability_probed\nemit provider_unavailable
+Extract -[#4338CA,dashed]-> Observability : emit page_*/degraded/provider_error
+Compose -[#4338CA,dashed]-> Observability : emit
+Inspect -[#4338CA,dashed]-> Observability : emit quality_issue
 
-NativeExtractor --> LayoutBlock : 文本/图片候选
-OcrEngine --> LayoutBlock : OCR 文本块
-ImageExtractor --> LayoutBlock : 图片块/截图块
-TableExtractor --> LayoutBlock : 表格块/表格截图块
-FormulaDetector --> LayoutBlock : 公式块/公式截图块
+Observability ..> Models : 构造 ObservabilityEvent
+Observability -[#4338CA]-> LogFile : JSON 日志
+Observability -[#4338CA]-> SkillResultOut : 附加关键事件 + 聚合耗时
 
-NativeExtractor --> ImageExtractor : 图片提取或区域截图
-NativeExtractor --> TableExtractor : 表格候选区域
-NativeExtractor --> FormulaDetector : 公式候选区域
-OcrEngine --> TableExtractor : 扫描表格候选
-OcrEngine --> FormulaDetector : 扫描公式候选
+' === 输出 ===
+Compose --> OutputMd : 写 Markdown
+AssetsMod --> OutputAssets : AssetManager 写资源
+Inspect --> OutputReport : 写报告
+Pipeline --> SkillResultOut : 构造返回值
 
-LayoutBlock --> PageResult : 汇总页面结果
-PageResult --> LayoutAnalyzer : 版面结构分析
-LayoutAnalyzer --> ReadingOrder : 栏结构/跨栏块/图表关系
-ReadingOrder --> MarkdownWriter : 有序内容块
-MarkdownWriter --> AssetManager : 写入资源引用
-AssetManager --> OutputAssets : 保存资源文件
-MarkdownWriter --> OutputMarkdown : 写入 Markdown
+' === 外置闭环：不在 Pipeline 内循环 ===
+SkillResultOut --> Agent : Agent 读取 status/tier/warnings\n+ trace_id/events/stage_timings 后决策
+SkillResultOut --> Entry : CLI 可选 while 循环在 L3 层
 
-OutputMarkdown --> QualityInspector : 检查 Markdown 结构和内容覆盖
-OutputAssets --> QualityInspector : 检查资源完整性
-PageResult --> QualityInspector : 检查页面耗时和块级质量
-QualityInspector --> QualityReport : 生成质量报告
-QualityReport --> OutputReport : 保存报告
-
-QualityInspector --> RetryManager : 不达标时生成问题列表
-RetryManager --> NativeExtractor : 局部重试文本/图片
-RetryManager --> OcrEngine : OCR 重试
-RetryManager --> TableExtractor : 表格重试或转截图
-RetryManager --> FormulaDetector : 公式重试或转截图
-RetryManager --> LayoutPlugin : 可选启用增强插件
-RetryManager --> FallbackManager : 超过重试次数或不可恢复
-FallbackManager --> LayoutBlock : 区域截图/整页截图兜底
-FallbackManager --> AssetManager : 保存兜底资源
-
-QualityInspector --> OutputMarkdown : 通过后确认最终结果
-
-note right of ExtractLayer
-  主路径以规则引擎和本地 OCR 为主：
-  - PyMuPDF
-  - pdfplumber
-  - Camelot
-  - Tesseract OCR
-  - OpenCV / Pillow
+' === 关键注释 ===
+note right of L2
+  关键不变量:
+  - Pipeline 单向无循环 (ADR-002)
+  - TaskBudget <= 60 分钟, 超预算剩余页走整页截图
+  - 每个 Stage 幂等
+  - retry_on_low_quality=True 仅允许一次针对性重试
+  - analyze 合入 pipeline 私有函数 (ADR-008),
+    但 stage="analyze" 事件仍存在, 可观测性不变
 end note
 
-note right of PluginLayer
-  增强能力可插拔：
-  仅在复杂页、扫描页、
-  或质量检测不达标时启用。
-  插件失败不能阻断主流程。
+note right of L3
+  Skill-First (ADR-001) + 精简 (ADR-008):
+  单文件 entry.py 同时承载 Skill API 与 CLI,
+  --retry-until-pass 在此层实现 while 循环.
+  对外契约零变化, Agent 完全无感.
 end note
 
-note bottom of QualityLayer
-  质量闭环负责：
-  内容覆盖率、阅读顺序、资源完整性、
-  表格质量、公式质量、OCR 质量、性能达标。
-  不通过则局部重试，最终降级兜底。
+note right of L0
+  优雅缺省 (ADR-004):
+  缺失可选依赖不报错,
+  只是 tier 自动降级为 basic/standard,
+  Agent 可据此决定是否值得再调用.
+end note
+
+note right of Observability
+  可观测性 (ADR-005):
+  - 结构化事件流作为单一真相来源
+  - 禁止裸 print / 裸 logging
+  - 升级 OTel 时只改此文件
+  - include_events=False 可关闭返回值事件
+end note
+
+note bottom of MetaLayer
+  通用 Skill 规范:
+  - WHEN: PDF->Markdown / 读论文 / 提取图表
+  - GUARANTEES: 资源引用真实, 扫描页有兜底,
+                调用时长 <= max_seconds
+  - NOT: 无 LLM / 无云服务 / 无语义理解
+end note
+
+note bottom of L1
+  核心领域最终形态 (ADR-006 + ADR-007):
+  core/ 保留 3 个文件, 职责分明:
+  - models.py: 所有数据结构 (纯 dataclass)
+  - assets.py: AssetManager (有状态, 文件 IO)
+  - ordering.py: 阅读顺序算法 (纯函数)
+  ObservabilityEvent 归属 observability.py, 不进 core/.
+end note
+
+note top of L2
+  V2.3 精简三合一 (ADR-008):
+  - capabilities.py 下沉为 pipeline 私有函数
+  - stages/analyze.py 合并到 pipeline 私有函数
+  - adapters/ 两文件合并为 entry.py 单文件
+  模块数: 11 -> 8 个导入路径
 end note
 
 @enduml

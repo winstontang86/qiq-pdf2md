@@ -1,0 +1,236 @@
+# Skill 机器可读元数据 (通用版)
+# 供 WorkBuddy / OpenClaw 等 Agent 平台在注册发现时读取。
+# 详细说明见 ./SKILL.md
+
+schema_version: "1.0"
+name: pdf-to-markdown
+package: qiq-pdf2md
+version: 0.1.0
+description: >
+  本地运行的 PDF -> Markdown 转换 Skill；保留图片、表格、公式，
+  支持扫描页兜底；不依赖 LLM 或云服务。返回结构化 SkillResult，
+  便于 Agent 根据质量报告决策。
+
+category: document-processing
+tags:
+  - pdf
+  - markdown
+  - ocr
+  - table-extraction
+  - formula-extraction
+  - local-only
+  - offline
+
+entry:
+  language: python
+  module: pdf2md.adapters.skill_entry
+  function: pdf_to_markdown
+  signature: "pdf_to_markdown(pdf_path: str, options: SkillOptions | dict | None = None) -> SkillResult"
+
+triggers:
+  intents:
+    - pdf_to_markdown
+    - extract_pdf_tables
+    - extract_pdf_figures
+    - ocr_scanned_pdf
+    - read_pdf_as_markdown
+  keywords_zh:
+    - "pdf 转 md"
+    - "pdf 转 markdown"
+    - "提取 pdf 表格"
+    - "提取 pdf 图片"
+    - "提取 pdf 公式"
+    - "读 pdf 论文"
+    - "pdf2md"
+  keywords_en:
+    - "pdf to markdown"
+    - "convert pdf"
+    - "parse pdf"
+    - "extract tables from pdf"
+    - "ocr pdf"
+    - "pdf2md"
+
+inputs:
+  required:
+    - name: pdf_path
+      type: string
+      description: PDF 文件绝对路径
+  options:
+    - name: output_dir
+      type: string
+      default: null
+      description: 输出目录；默认与 PDF 同目录
+    - name: max_seconds
+      type: integer
+      default: 3600
+      description: 任务级总预算 (秒), 超过则剩余页走整页截图
+    - name: max_seconds_per_page
+      type: integer
+      default: 30
+    - name: soft_timeout_seconds
+      type: integer
+      default: 25
+    - name: enable_ocr
+      type: boolean
+      default: true
+    - name: enable_layout_model
+      type: boolean
+      default: false
+    - name: enable_table_structure
+      type: boolean
+      default: true
+    - name: enable_formula_crop
+      type: boolean
+      default: true
+    - name: quality_threshold
+      type: number
+      default: 0.90
+    - name: render_dpi
+      type: integer
+      default: 200
+    - name: fallback_render_dpi
+      type: integer
+      default: 150
+    - name: retry_on_low_quality
+      type: boolean
+      default: false
+      description: 是否允许 Pipeline 在本次调用中做单次针对性重试
+    - name: max_retry_per_page
+      type: integer
+      default: 2
+    - name: log_level
+      type: "enum(debug,info,warn,error)"
+      default: info
+      description: 日志级别 (ADR-005)
+    - name: include_events
+      type: boolean
+      default: true
+      description: 是否在 SkillResult 中包含关键事件列表
+    - name: log_file
+      type: "string|null"
+      default: null
+      description: 若非空, JSON 事件日志同时写入该文件
+
+outputs:
+  type: object
+  name: SkillResult
+  fields:
+    - { name: status,            type: "enum(ok,partial,failed)" }
+    - { name: output_md_path,    type: "string|null" }
+    - { name: assets_dir,        type: "string|null" }
+    - { name: report_path,       type: "string|null" }
+    - { name: quality_report,    type: "object" }
+    - { name: capabilities_used, type: "array<string>" }
+    - { name: tier,              type: "enum(basic,standard,enhanced)" }
+    - { name: warnings,          type: "array<string>" }
+    - { name: elapsed_seconds,   type: "number" }
+    - { name: pages_total,       type: "integer" }
+    - { name: pages_fallback,    type: "integer" }
+    # 可观测性字段 (ADR-005)
+    - { name: trace_id,          type: "string",  description: "本次调用唯一 ID, 贯穿所有日志与事件" }
+    - { name: events,            type: "array<ObservabilityEvent>", description: "关键事件列表, 默认只含 warn 及以上 + 阶段边界" }
+    - { name: stage_timings,     type: "object<string,int>", description: "各 Stage 耗时 (毫秒), 如 {analyze:120, extract:48000}" }
+
+event_schema:
+  name: ObservabilityEvent
+  fields:
+    - { name: ts,          type: "string",   description: "ISO-8601 含毫秒" }
+    - { name: trace_id,    type: "string" }
+    - { name: stage,       type: "enum(entry,capabilities,analyze,extract,compose,inspect,retry,budget,fallback)" }
+    - { name: event,       type: "string",   description: "事件名, 如 page_start / degraded / quality_issue" }
+    - { name: level,       type: "enum(debug,info,warn,error)", default: "info" }
+    - { name: page_index,  type: "integer|null" }
+    - { name: elapsed_ms,  type: "integer|null" }
+    - { name: data,        type: "object",   description: "事件特定附加字段" }
+  core_events:
+    - pipeline_start
+    - pipeline_end
+    - capability_probed
+    - stage_start
+    - stage_end
+    - page_start
+    - page_end
+    - page_timeout
+    - budget_warning
+    - budget_exhausted
+    - provider_unavailable
+    - provider_error
+    - degraded
+    - quality_issue
+    - retry_attempt
+
+guarantees:
+  - "单次调用耗时 <= options.max_seconds (默认 3600s)"
+  - "output.md 中引用的资源路径一定真实存在"
+  - "扫描页至少返回 OCR 文本或整页截图"
+  - "任何情况下均返回 SkillResult, 不以异常中断调用链"
+  - "完全本地执行, 不访问网络"
+
+non_goals:
+  - "语义理解 / 摘要 / 翻译"
+  - "手写公式识别"
+  - "在线 OCR / LLM / 云文档服务"
+  - "生成 DOCX / HTML 站点"
+
+capabilities:
+  tiers:
+    basic:
+      requires: ["pymupdf"]
+      features:
+        - 原生文字 PDF 提取
+        - 内嵌图片提取
+        - 整页截图兜底
+    standard:
+      requires: ["pymupdf", "pdfplumber", "pytesseract"]
+      features:
+        - 结构化表格 (Markdown/HTML)
+        - 扫描页 OCR
+        - 双栏阅读顺序
+    enhanced:
+      requires: ["pymupdf", "pdfplumber", "pytesseract", "paddleocr"]
+      features:
+        - 复杂版面分析
+        - 扫描论文增强识别
+
+runtime:
+  executor: python
+  python_version: ">=3.10"
+  os_supported: ["Linux", "macOS", "Windows"]
+  offline: true
+  network_access: false
+
+observability:
+  # ADR-005: 结构化事件流作为唯一真相来源
+  strategy: structured_event_stream
+  event_schema_ref: "#/event_schema"
+  outputs:
+    - name: json_log
+      destination: stderr
+      note: "每行一个事件, 可通过 options.log_file 同时写入文件"
+    - name: skill_result_events
+      destination: "SkillResult.events"
+      note: "默认只含 warn 及以上 + 阶段边界 + budget/degraded/quality_issue/retry 事件"
+    - name: stage_timings
+      destination: "SkillResult.stage_timings"
+      note: "各 Stage 耗时聚合 (毫秒), 便于定位瓶颈"
+  artifacts:
+    - output.md
+    - "<stem>_assets/"
+    - quality_report.json
+    - pdf2md.log (可选, 通过 log_file 指定)
+  controls:
+    - options.log_level
+    - options.include_events
+    - options.log_file
+
+safety:
+  reads: ["pdf_path (read-only)"]
+  writes: ["output_dir (and <stem>_assets/ under it)"]
+  network: none
+  side_effects: "仅写入 output_dir 下的文件"
+
+docs:
+  skill_md: ./SKILL.md
+  architecture: ./docs/02-架构设计.md
+  diagrams: ./docs/03-架构设计图.md
+  adr_index: ./docs/adr/README.md

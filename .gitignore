@@ -1,0 +1,61 @@
+# ==== Python 构建/运行时缓存 ====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+MANIFEST
+
+# ==== 虚拟环境 ====
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# ==== 测试与类型检查 ====
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+nosetests.xml
+
+# ==== 本项目生成物 ====
+# 测试 fixtures 里被转换产生的 md / assets / report（留 pdf 即可）
+tests/fixtures/*.md
+tests/fixtures/*.quality_report.json
+tests/fixtures/*_assets/
+
+# ==== IDE / 编辑器 ====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ==== macOS / Windows ====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ==== 本地 agent 工具的工作目录 ====
+.codebuddy/
+.workbuddy/
+.claude/
+.cursor/
+
+# ==== 临时/日志 ====
+*.log
+pdf2md.log
+tmp/
+.tmp/

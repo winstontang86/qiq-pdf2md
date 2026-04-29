@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qiq-pdf2md"
-version = "0.1.0"
-description = "本地 PDF 转 Markdown 工具，保留图片、表格、公式，并提供质量检测闭环。"
+version = "0.4.0"
+description = "Skill-First 的本地 PDF -> Markdown 转换器；保留图片/表格/公式，支持扫描页兜底，不依赖 LLM 或云服务。"
 requires-python = ">=3.10"
 dependencies = [
     "PyMuPDF>=1.24.0",
@@ -13,23 +13,34 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# standard tier: 结构化表格 + OCR
 ocr = [
     "pytesseract>=0.3.13",
 ]
 table = [
     "pdfplumber>=0.11.0",
 ]
+# enhanced tier: 增强版面分析
 enhanced = [
     "paddleocr>=2.7.0",
 ]
+# 全量依赖
 all = [
     "pytesseract>=0.3.13",
     "pdfplumber>=0.11.0",
     "paddleocr>=2.7.0",
 ]
+# 测试用
+test = [
+    "pytest>=8.0.0",
+    "reportlab>=4.0.0",
+]
 
 [project.scripts]
-pdf2md = "pdf2md.cli:main"
+# CLI 是 Skill 入口的薄封装 (ADR-001 + ADR-008 单文件双入口)
+pdf2md = "pdf2md.adapters.entry:main"
 
+# src-layout 包结构
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["pdf2md*"]

@@ -1,0 +1,413 @@
+"""
+pdf2md.stages.inspect — 质量检测（S1：覆盖率 + 资源完整性）。
+
+S1 仅实现两个维度以通过验收清单；其他维度在 S2/S3 补齐，但评分逻辑已准备好权重结构。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from pdf2md.core.models import (
+    LayoutBlock,
+    PageResult,
+    QualityIssue,
+    QualityReport,
+    RetryAction,
+)
+from pdf2md.observability import emit
+
+if TYPE_CHECKING:
+    from pdf2md.core.models import TaskContext
+
+
+# 权重（与 docs/02 §9 对齐）
+_WEIGHTS = {
+    "coverage": 30,
+    "assets": 15,
+    "ordering": 20,
+    "tables": 10,
+    "formulas": 10,
+    "ocr": 10,
+    "performance": 5,
+}
+
+
+# =============================================================
+# A: 维度检测
+# =============================================================
+
+
+def _score_coverage(
+    ctx: "TaskContext", page_results: list[PageResult], blocks: list[LayoutBlock]
+) -> tuple[float, list[QualityIssue]]:
+    """覆盖率：非空内容页数 / 总页数；fullpage 兜底页视为部分覆盖。"""
+    issues: list[QualityIssue] = []
+    total = max(1, ctx.pages_total)
+    non_empty = 0
+    for pr in page_results:
+        has_non_fallback = any(b.block_type != "page_fallback" for b in pr.blocks)
+        if has_non_fallback:
+            non_empty += 1
+        else:
+            issues.append(
+                QualityIssue(
+                    page_index=pr.page_index,
+                    code="COVERAGE_LOW",
+                    message=f"第 {pr.page_index + 1} 页仅含整页兜底，结构化内容覆盖率过低",
+                    severity="high",
+                    retry_action="rerun_ocr_higher_dpi",
+                )
+            )
+    return non_empty / total, issues
+
+
+def _score_assets(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> tuple[float, list[QualityIssue]]:
+    """资源完整性：所有 asset_path 必须真实存在。"""
+    issues: list[QualityIssue] = []
+    asset_blocks = [b for b in blocks if b.asset_path]
+    if not asset_blocks:
+        return 1.0, issues
+
+    assets_dir = Path(ctx.assets_dir)
+    missing = 0
+    for b in asset_blocks:
+        rel = b.asset_path or ""
+        if not (assets_dir / rel).exists():
+            missing += 1
+            issues.append(
+                QualityIssue(
+                    page_index=b.page_index,
+                    code="ASSET_MISSING",
+                    message=f"引用的资源不存在: {rel}",
+                    severity="critical",
+                    retry_action="rerun_image_extraction",
+                )
+            )
+    ratio = 1.0 - (missing / len(asset_blocks))
+    return max(0.0, ratio), issues
+
+
+def _score_ordering(
+    ctx: "TaskContext", page_results: list[PageResult], blocks: list[LayoutBlock]
+) -> tuple[float, list[QualityIssue]]:
+    """阅读顺序：检查同页内块按 (y, x) 单调（允许少量乱序）。"""
+    issues: list[QualityIssue] = []
+    if not blocks:
+        return 1.0, issues
+
+    # 按页分组评估
+    from collections import defaultdict
+
+    by_page: dict[int, list[LayoutBlock]] = defaultdict(list)
+    for b in blocks:
+        by_page[b.page_index].append(b)
+
+    total_pages = max(1, len(by_page))
+    bad_pages = 0
+    for pi, bs in by_page.items():
+        # 跳过只有 fallback 的页
+        non_fb = [b for b in bs if b.block_type != "page_fallback"]
+        if len(non_fb) < 2:
+            continue
+        inversions = 0
+        for i in range(1, len(non_fb)):
+            prev = non_fb[i - 1]
+            cur = non_fb[i]
+            # y 递减视为乱序（除非 cur 是同 y 附近的右栏）
+            if cur.bbox[1] + 2.0 < prev.bbox[1]:
+                inversions += 1
+        if inversions > max(1, len(non_fb) // 5):
+            bad_pages += 1
+            issues.append(
+                QualityIssue(
+                    page_index=pi,
+                    code="ORDER_COLUMN_WRONG",
+                    message=f"第 {pi + 1} 页检测到 {inversions} 处阅读顺序逆序",
+                    severity="medium",
+                    retry_action="rerun_alt_reading_order",
+                )
+            )
+
+    score = 1.0 - (bad_pages / total_pages) * 0.5  # 最多扣到 0.5
+    return max(0.0, score), issues
+
+
+def _score_tables(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> tuple[float, list[QualityIssue]]:
+    """表格：没有表格或表格比例 < 10% 视为满分；否则按 table_md / table_image 的比值给分。"""
+    table_types = {"table_md", "table_html", "table_image"}
+    tbs = [b for b in blocks if b.block_type in table_types]
+    if not tbs:
+        return 1.0, []
+    md_like = sum(1 for b in tbs if b.block_type in ("table_md", "table_html"))
+    ratio = md_like / len(tbs)
+    # 至少保留 0.6 下限：截图兜底也是"质量可接受"，只是不够完美
+    return max(0.6, ratio), []
+
+
+def _score_ocr(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> tuple[float, list[QualityIssue]]:
+    """OCR：若有 ocr 来源块，以平均 confidence 评分；否则视为 1.0（无需 OCR）。"""
+    ocr_blocks = [b for b in blocks if b.source == "ocr"]
+    if not ocr_blocks:
+        return 1.0, []
+    avg = sum(b.confidence for b in ocr_blocks) / len(ocr_blocks)
+    issues: list[QualityIssue] = []
+    if avg < 0.6:
+        issues.append(
+            QualityIssue(
+                page_index=-1,
+                code="OCR_LOW_CONFIDENCE",
+                message=f"OCR 平均置信度 {avg:.2f} 低于 0.6",
+                severity="medium",
+                retry_action="rerun_ocr_higher_dpi",
+            )
+        )
+    return max(0.0, min(1.0, avg)), issues
+
+
+def _check_md_structure(ctx: "TaskContext") -> list[QualityIssue]:
+    """docs/01 §4.8 Markdown 结构合法性维度。
+
+    只做文档级检查：
+      - 代码块 fence (```) 成对出现；
+      - Markdown 表格行列数一致；
+      - 图片引用的相对路径可在 assets_dir 下找到。
+    发现问题以 critical issue 形式返回，不参与加权总分，但会使 passed=False。
+    """
+    from pathlib import Path
+
+    md_path = Path(ctx.md_path)
+    if not md_path.exists():
+        return [
+            QualityIssue(
+                page_index=-1,
+                code="MD_STRUCTURE_INVALID",
+                message="output.md 不存在",
+                severity="critical",
+            )
+        ]
+
+    text = md_path.read_text(encoding="utf-8")
+    issues: list[QualityIssue] = []
+
+    # 1) code fence 成对
+    fences = text.count("```")
+    if fences % 2 != 0:
+        issues.append(
+            QualityIssue(
+                page_index=-1,
+                code="MD_STRUCTURE_INVALID",
+                message=f"未闭合的代码块（``` 出现 {fences} 次）",
+                severity="critical",
+            )
+        )
+
+    # 2) Markdown 表格行列数一致
+    import re
+
+    current_block: list[str] = []
+    for line in text.splitlines() + [""]:
+        if line.lstrip().startswith("|") and line.rstrip().endswith("|"):
+            current_block.append(line)
+        else:
+            if len(current_block) >= 2:
+                # 第 2 行应为分隔行，其余为数据行；统一 cell count
+                col_counts = [
+                    len([c for c in re.split(r"(?<!\\)\|", ln) if c.strip() != ""]) for ln in current_block
+                ]
+                if len(set(col_counts)) > 1:
+                    issues.append(
+                        QualityIssue(
+                            page_index=-1,
+                            code="MD_STRUCTURE_INVALID",
+                            message=f"Markdown 表格列数不一致: {col_counts}",
+                            severity="critical",
+                        )
+                    )
+            current_block = []
+
+    # 3) 图片引用可达性
+    assets_root = md_path.parent
+    for m in re.finditer(r"!\[[^\]]*\]\(([^)]+)\)", text):
+        rel = m.group(1)
+        if not (assets_root / rel).exists():
+            issues.append(
+                QualityIssue(
+                    page_index=-1,
+                    code="MD_STRUCTURE_INVALID",
+                    message=f"Markdown 引用的资源不存在: {rel}",
+                    severity="critical",
+                )
+            )
+            break  # 一处即足够提示，避免日志爆炸
+
+    return issues
+
+
+def _score_formulas(
+    ctx: "TaskContext", blocks: list[LayoutBlock]
+) -> tuple[float, list[QualityIssue]]:
+    """公式：没有公式 → 1.0；否则按 formula_text / formula_image 比例。
+
+    截图兜底是"合格但不完美"——维持 0.6 下限（与表格对齐）。
+    """
+    formula_types = {"formula_text", "formula_image"}
+    fbs = [b for b in blocks if b.block_type in formula_types]
+    if not fbs:
+        return 1.0, []
+    text_like = sum(1 for b in fbs if b.block_type == "formula_text")
+    ratio = text_like / len(fbs)
+    issues: list[QualityIssue] = []
+    if ratio < 0.3 and len(fbs) >= 3:
+        issues.append(
+            QualityIssue(
+                page_index=-1,
+                code="FORMULA_GARBLED",
+                message=f"公式 {len(fbs)} 个中仅 {text_like} 个保留为文本，其余已截图",
+                severity="medium",
+                retry_action="rerun_formula_as_image",
+            )
+        )
+    return max(0.6, ratio), issues
+
+
+def _score_performance(
+    ctx: "TaskContext", page_results: list[PageResult]
+) -> tuple[float, list[QualityIssue]]:
+    """性能：有多少页超过 max_seconds_per_page。"""
+    if not page_results:
+        return 1.0, []
+    limit = ctx.options.max_seconds_per_page
+    bad = sum(1 for pr in page_results if pr.elapsed_seconds > limit)
+    ratio_ok = 1.0 - (bad / len(page_results))
+    issues: list[QualityIssue] = []
+    if bad > 0:
+        issues.append(
+            QualityIssue(
+                page_index=-1,
+                code="PAGE_TIMEOUT_HARD",
+                message=f"{bad} 页处理超过 {limit}s 硬超时",
+                severity="high",
+                retry_action="fullpage_fallback",
+            )
+        )
+    return max(0.0, ratio_ok), issues
+
+
+# =============================================================
+# B: 严重错误判定
+# =============================================================
+
+
+def _has_critical(issues: list[QualityIssue]) -> bool:
+    return any(i.severity == "critical" for i in issues)
+
+
+# =============================================================
+# C: 重试计划
+# =============================================================
+
+
+def _build_retry_plan(issues: list[QualityIssue]) -> list[RetryAction]:
+    plan: list[RetryAction] = []
+    for iss in issues:
+        if iss.retry_action is None:
+            continue
+        # 映射到 RetryActionKind，非法动作跳过
+        try:
+            plan.append(
+                RetryAction(
+                    page_index=iss.page_index,
+                    action=iss.retry_action,  # type: ignore[arg-type]
+                    reason=iss.message,
+                )
+            )
+        except Exception:
+            continue
+    return plan
+
+
+# =============================================================
+# D: 顶层入口
+# =============================================================
+
+
+def run(
+    ctx: "TaskContext", page_results: list[PageResult], blocks: list[LayoutBlock]
+) -> QualityReport:
+    issues: list[QualityIssue] = []
+    per_page: dict[int, float] = {}
+
+    cov_score, cov_issues = _score_coverage(ctx, page_results, blocks)
+    issues.extend(cov_issues)
+
+    asset_score, asset_issues = _score_assets(ctx, blocks)
+    issues.extend(asset_issues)
+
+    order_score, order_issues = _score_ordering(ctx, page_results, blocks)
+    issues.extend(order_issues)
+
+    table_score, table_issues = _score_tables(ctx, blocks)
+    issues.extend(table_issues)
+
+    ocr_score, ocr_issues = _score_ocr(ctx, blocks)
+    issues.extend(ocr_issues)
+
+    formula_score, formula_issues = _score_formulas(ctx, blocks)
+    issues.extend(formula_issues)
+
+    perf_score, perf_issues = _score_performance(ctx, page_results)
+    issues.extend(perf_issues)
+
+    # Markdown 结构合法性（docs/01 §4.8）——不加权, 但可触发 critical
+    issues.extend(_check_md_structure(ctx))
+
+    dim_scores: dict[str, float] = {
+        "coverage": cov_score,
+        "assets": asset_score,
+        "ordering": order_score,
+        "tables": table_score,
+        "formulas": formula_score,
+        "ocr": ocr_score,
+        "performance": perf_score,
+    }
+
+    # 加权总分
+    total_weight = sum(_WEIGHTS.values())
+    weighted = sum(dim_scores[d] * _WEIGHTS[d] for d in _WEIGHTS) / total_weight
+    score = round(weighted, 4)
+
+    # per-page：以覆盖率为主
+    for pr in page_results:
+        has_non_fallback = any(b.block_type != "page_fallback" for b in pr.blocks)
+        per_page[pr.page_index] = 1.0 if has_non_fallback else 0.5
+
+    passed = (score >= ctx.options.quality_threshold) and not _has_critical(issues)
+
+    # 发事件
+    for iss in issues:
+        emit(
+            ctx,
+            "quality_issue",
+            "inspect",
+            level="warn" if iss.severity in ("low", "medium") else "error",
+            page_index=iss.page_index,
+            code=iss.code,
+            severity=iss.severity,
+            retry_action=iss.retry_action,
+        )
+
+    return QualityReport(
+        passed=passed,
+        score=score,
+        threshold=ctx.options.quality_threshold,
+        issues=issues,
+        retry_plan=_build_retry_plan(issues),
+        per_page_scores=per_page,
+    )
